@@ -11,6 +11,7 @@ from llm_claw.providers.aisa_reddit import AIsaRedditProvider
 from llm_claw.providers.aisa_twitter import AIsaTwitterProvider
 from llm_claw.providers.aisa_apollo_people import AIsaApolloPeopleProvider
 from llm_claw.providers.aisa_tavily import AIsaTavilyProvider
+from llm_claw.providers.aisa_exa import AIsaExaProvider
 from llm_claw.providers.aisa_scholar import AIsaScholarProvider
 from llm_claw.providers.github import GitHubProvider
 from llm_claw.providers.hacker_news import HackerNewsProvider
@@ -30,6 +31,8 @@ def build_provider(name: ProviderName, settings: Settings):
         return AIsaApolloPeopleProvider(settings)
     if name == "aisa_tavily":
         return AIsaTavilyProvider(settings)
+    if name == "aisa_exa":
+        return AIsaExaProvider(settings)
     if name == "aisa_scholar":
         return AIsaScholarProvider(settings)
     if name == "github":
@@ -61,6 +64,7 @@ def list_provider_statuses(settings: Settings) -> list[dict[str, str | bool]]:
         "aisa_twitter",
         "aisa_apollo_people",
         "aisa_tavily",
+        "aisa_exa",
         "aisa_scholar",
         "aisa_jina_rerank",
         "aisa_similarweb",
@@ -84,6 +88,7 @@ def list_provider_statuses(settings: Settings) -> list[dict[str, str | bool]]:
             "aisa_twitter": bool(settings.aisa_api_key),
             "aisa_apollo_people": bool(settings.aisa_api_key),
             "aisa_tavily": bool(settings.aisa_api_key),
+            "aisa_exa": bool(settings.aisa_api_key),
             "aisa_scholar": bool(settings.aisa_api_key),
             "aisa_jina_rerank": bool(settings.aisa_api_key),
             "aisa_similarweb": bool(settings.aisa_api_key),

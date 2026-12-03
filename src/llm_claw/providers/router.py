@@ -32,6 +32,9 @@ class ProviderRouter:
             selected.append("aisa_apollo_people")
         if "aisa_tavily" in allowed and self.settings.aisa_tavily_max_queries > 0:
             selected.append("aisa_tavily")
+        if ("aisa_exa" in allowed and self.settings.aisa_api_key and task.source_policy.primary_document_queries
+                and any(lane.provider == "aisa_exa" and lane.query_limit > 0 for lane in task.provider_policy.source_plan)):
+            selected.append("aisa_exa")
         if "aisa_scholar" in allowed and self.settings.aisa_scholar_max_queries > 0 and task.task_type == "commercial_deep_research":
             selected.append("aisa_scholar")
         if "github" in allowed and self.settings.github_max_queries > 0:

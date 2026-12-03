@@ -67,6 +67,7 @@ stream remains a migration fallback.
 
 - `LLM_CLAW_WORKSPACE`: workspace path; defaults to current directory.
 - `LLM_CLAW_PROVIDER_ALLOWLIST`: comma-separated provider names.
+- For planned public original-document checks, `aisa_exa` can use the existing `AISA_API_KEY` to find candidate URLs. It uses one marked query in place of the OpenAI corroboration lane when both are planned and Exa is enabled and available to the router. Exa highlights do not count as source evidence; the crawler still fetches and extracts the original page.
 - `LLM_CLAW_REQUIRE_RAW_SOURCE_FETCH`: defaults to `true`.
 - `LLM_CLAW_CACHE_DIR`: defaults to `.llm_claw/cache`.
 - `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `PERPLEXITY_API_KEY`, `OPENAI_API_KEY`, `SEARCH_API_KEY`: enable optional providers.

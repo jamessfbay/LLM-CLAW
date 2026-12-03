@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import ipaddress
 from html.parser import HTMLParser
 from html import escape
@@ -8,15 +10,20 @@ import os
 import re
 import socket
 import subprocess
+import zlib
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlunparse
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from llm_claw.config import Settings
 from llm_claw.models import CandidateSource, ProviderName, RawSource, SourceFetchDiagnostic
 from llm_claw.providers.aisa_client import AIsaClient
+from llm_claw.publisher_artifacts import is_artifact_editorial, is_publisher_artifact, publisher_artifact_kind, publisher_artifact_passage
+from llm_claw.url_scope import DOCUMENT_HOST, document_topic_word, publisher_document_host
 
 
 class SourceFetcher:
@@ -33,7 +40,8 @@ class SourceFetcher:
         return sources
 
     def fetch_with_diagnostics(
-        self, candidates: list[CandidateSource], *, allowed_providers: set[ProviderName] | None = None
+        self, candidates: list[CandidateSource], *, allowed_providers: set[ProviderName] | None = None,
+        follow_sec_filings: bool = True,
     ) -> tuple[list[RawSource], list[SourceFetchDiagnostic]]:
         self.raw_dir.mkdir(parents=True, exist_ok=True)
         sources: list[RawSource] = []
@@ -49,7 +57,7 @@ class SourceFetcher:
                 diagnostics.append(diagnostic)
                 if source:
                     sources.append(source)
-                    for linked in _sec_filing_document_candidates(source):
+                    for linked in _sec_filing_document_candidates(source) if follow_sec_filings else []:
                         key = linked.url.rstrip("/").lower()
                         if key in queued_urls or len(queued_urls) >= 200:
                             continue
@@ -139,22 +147,25 @@ class SourceFetcher:
             if snapshot:
                 return snapshot
         user_agent = self.settings.source_user_agent
-        request = Request(candidate.url, headers={"User-Agent": user_agent})
+        request = Request(candidate.url, headers={"User-Agent": user_agent, "Accept-Encoding": "gzip, identity"})
         fetch_mode = "http"
+        content_encoding = ""
         http_status: int | None = None
         final_url: str | None = None
         error: str | None = None
+        allow_browser = os.getenv("CLAW_ENABLE_BROWSER_FETCH") == "1" and not candidate.metadata.get("documentation_parent_url") and not candidate.metadata.get("linked_from_url")
         try:
-            with _open_url(request, timeout=15) as response:
+            with _open_public_document(request, timeout=15) as response:
                 data = response.read(self.settings.source_max_bytes + 1)
                 content_type = response.headers.get("content-type", "")
+                content_encoding = response.headers.get("content-encoding", "")
                 http_status = getattr(response, "status", None)
                 final_url = response.geturl()
         except Exception as exc:
             error = str(exc)
             fetched = _curl_fetch(candidate.url, user_agent)
             if not fetched:
-                if os.getenv("CLAW_ENABLE_BROWSER_FETCH") == "1":
+                if allow_browser:
                     browser = _browser_fetch(candidate.url, user_agent, self.settings.source_allowed_hosts)
                     if browser:
                         data, content_type, final_url = browser
@@ -176,31 +187,39 @@ class SourceFetcher:
             return None, _diagnostic(candidate, status="dropped", fetch_mode=fetch_mode, drop_reason="source_too_large", bytes=len(data))
         if final_url and (redirect_error := _public_url_error(final_url, self.settings.source_allowed_hosts)):
             return None, _diagnostic(candidate, status="dropped", fetch_mode=fetch_mode, final_url=final_url, drop_reason=f"redirect_{redirect_error}")
+        data, encoding_error = _decode_response_body(data, content_encoding, self.settings.source_max_bytes)
+        if encoding_error:
+            return None, _diagnostic(candidate, status="dropped", fetch_mode=fetch_mode, final_url=final_url,
+                                     http_status=http_status, content_type=content_type, drop_reason=encoding_error)
         digest, suffix, path, text = self._persist_response(candidate, data, content_type)
         drop_reason = _drop_reason(text, raw_data=data, http_status=http_status)
-        if drop_reason and fetch_mode == "http":
+        no_replay = {"interstitial_response", "maintenance_page"}
+        if drop_reason and drop_reason not in no_replay and fetch_mode == "http":
             curl_retry = _curl_fetch(candidate.url, user_agent)
             if curl_retry:
                 data, content_type = curl_retry
                 fetch_mode = "curl"
                 digest, suffix, path, text = self._persist_response(candidate, data, content_type)
                 drop_reason = _drop_reason(text, raw_data=data, http_status=http_status)
-        if drop_reason and fetch_mode != "node":
+        if drop_reason and drop_reason not in no_replay and fetch_mode != "node":
             node_retry = _node_fetch(candidate.url, user_agent)
             if node_retry:
                 data, content_type = node_retry
                 fetch_mode = "node"
                 digest, suffix, path, text = self._persist_response(candidate, data, content_type)
                 drop_reason = _drop_reason(text, raw_data=data, http_status=http_status)
-        if drop_reason and fetch_mode != "browser" and os.getenv("CLAW_ENABLE_BROWSER_FETCH") == "1":
+        if drop_reason and drop_reason not in no_replay and fetch_mode != "browser" and allow_browser:
             browser = _browser_fetch(candidate.url, user_agent, self.settings.source_allowed_hosts)
             if browser:
                 data, content_type, final_url = browser
                 fetch_mode = "browser"
                 digest, suffix, path, text = self._persist_response(candidate, data, content_type)
                 drop_reason = _drop_reason(text, raw_data=data, http_status=http_status)
-        if drop_reason and fetch_mode not in {"aisa_tavily_extract", "aisa_reddit_comments"}:
-            fallback = self._aisa_fallback(candidate, allowed_providers)
+        if drop_reason and drop_reason != "maintenance_page" and fetch_mode not in {"aisa_tavily_extract", "aisa_reddit_comments"}:
+            # A browser challenge is not the document. Use the authorized public
+            # post API if configured; don't retry the challenge through another client.
+            fallback = (self._aisa_reddit_thread(candidate, allowed_providers) if drop_reason == "interstitial_response"
+                        else self._aisa_fallback(candidate, allowed_providers))
             if fallback:
                 data, content_type, fetch_mode = fallback
                 http_status = None
@@ -221,15 +240,19 @@ class SourceFetcher:
                 drop_reason=drop_reason,
                 error=error,
             )
+        is_pdf = suffix == ".pdf" and data.lstrip().startswith(b"%PDF-")
+        metadata = dict(candidate.metadata)
+        if not is_pdf:
+            metadata.pop("indexed_publisher_document", None)
         source_type = (
             "youtube"
             if _is_youtube_url(candidate.url)
             else "government_api"
             if suffix == ".json" or candidate.source_type == "government_api"
             else "official_pdf"
-            if suffix == ".pdf" and candidate.is_official
+            if is_pdf and candidate.is_official
             else "pdf"
-            if suffix == ".pdf"
+            if is_pdf
             else "official_html"
             if candidate.is_official
             else "webpage"
@@ -237,14 +260,14 @@ class SourceFetcher:
         source = RawSource(
             id=f"src_{digest[:12]}",
             candidate_id=candidate.id,
-            source_url=candidate.url,
+            source_url=final_url or candidate.url,
             source_title=candidate.title,
             publisher=candidate.publisher,
             source_type=source_type,
             content_hash=digest,
             raw_path=str(path),
             text=text,
-            metadata={**candidate.metadata, "content_type": content_type, "fetch_mode": fetch_mode, "final_url": final_url},
+            metadata={**metadata, "content_type": content_type, "fetch_mode": fetch_mode, "final_url": final_url},
         )
         return source, _diagnostic(
             candidate,
@@ -311,6 +334,9 @@ class SourceFetcher:
             pieces.append(f"Original public source: {candidate.url}")
             html = "<html><body>" + "".join(f"<p>{escape(piece)}</p>" for piece in pieces if piece) + "</body></html>"
             return html.encode("utf-8")[: self.settings.source_max_bytes], "text/html", f"{candidate.provider}_api"
+        reddit_thread = self._aisa_reddit_thread(candidate, allowed_providers)
+        if reddit_thread:
+            return reddit_thread
         if "aisa_tavily" in allowed_providers and self.settings.provider_enabled("aisa_tavily") and self._reserve_fallback("extract"):
             try:
                 payload = self.aisa.post("/apis/v1/tavily/extract", {"urls": [candidate.url], "extract_depth": "basic"})
@@ -324,30 +350,32 @@ class SourceFetcher:
                             return content[: self.settings.source_max_bytes].encode("utf-8"), "text/plain", "aisa_tavily_extract"
             except Exception:
                 pass
-        if (
-            "aisa_reddit" in allowed_providers
-            and self.settings.provider_enabled("aisa_reddit")
-            and urlparse(candidate.url).hostname in {"reddit.com", "www.reddit.com", "old.reddit.com"}
-            and self._reserve_fallback("reddit")
-        ):
-            try:
-                payload = self.aisa.get("/apis/v1/reddit/post/comments", {"url": candidate.url})
-                post = payload.get("post") if isinstance(payload.get("post"), dict) else {}
-                returned_url = str(post.get("url") or post.get("permalink") or "")
-                if returned_url:
-                    returned_url = urljoin("https://www.reddit.com", returned_url)
-                    if urlparse(returned_url).path.rstrip("/") != urlparse(candidate.url).path.rstrip("/"):
-                        return None
-                comments = payload.get("comments") if isinstance(payload.get("comments"), list) else []
-                pieces = [str(post.get("title") or ""), str(post.get("selftext") or "")]
-                pieces.extend(str(item.get("body") or "") for item in comments[:10] if isinstance(item, dict))
-                content = "\n\n".join(piece.strip() for piece in pieces if piece.strip())
-                if len(content) >= 40:
-                    html = "<html><body>" + "".join(f"<p>{escape(piece)}</p>" for piece in pieces if piece.strip()) + "</body></html>"
-                    return html.encode("utf-8")[: self.settings.source_max_bytes], "text/html", "aisa_reddit_comments"
-            except Exception:
-                pass
         return None
+
+    def _aisa_reddit_thread(self, candidate: CandidateSource, allowed_providers: set[ProviderName]) -> tuple[bytes, str, str] | None:
+        thread = _reddit_thread_id(candidate.url)
+        if not (
+            thread and self.settings.aisa_api_key and "aisa_reddit" in allowed_providers
+            and self.settings.provider_enabled("aisa_reddit") and self._reserve_fallback("reddit")
+        ):
+            return None
+        try:
+            payload = self.aisa.get("/apis/v1/reddit/post/comments", {"url": candidate.url})
+            post = payload.get("post") if isinstance(payload.get("post"), dict) else {}
+            permalink = str(post.get("permalink") or post.get("url") or "")
+            post_id = str(post.get("id") or post.get("name") or "").lower().removeprefix("t3_")
+            linked_id = _reddit_thread_id(urljoin("https://www.reddit.com", permalink)) if permalink else None
+            if (linked_id or post_id) != thread or (post_id and post_id != thread):
+                return None
+            paragraphs = _reddit_own_paragraphs(post.get("selftext"))
+            paragraphs.extend(_reddit_discussion_paragraphs(payload.get("comments"), thread))
+            if len(" ".join(paragraphs)) < 40:
+                return None
+            title = str(post.get("title") or "").strip()
+            html = "<html><body>" + "".join(f"<p>{escape(piece)}</p>" for piece in [title, *paragraphs] if piece) + "</body></html>"
+            return html.encode("utf-8")[: self.settings.source_max_bytes], "text/html", "aisa_reddit_comments"
+        except Exception:
+            return None
 
     def _reserve_fallback(self, fallback_type: str) -> bool:
         with self._fallback_lock:
@@ -382,6 +410,21 @@ class SourceFetcher:
 
 def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _decode_response_body(data: bytes, encoding: str, limit: int) -> tuple[bytes, str | None]:
+    encoding = encoding.strip().lower()
+    if encoding not in {"", "identity", "gzip", "x-gzip"}:
+        return b"", "unsupported_content_encoding"
+    if encoding in {"gzip", "x-gzip"} or data.startswith(b"\x1f\x8b"):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as body:
+                data = body.read(limit + 1)
+        except (EOFError, OSError, zlib.error):
+            return b"", "invalid_content_encoding"
+    if len(data) > limit:
+        return b"", "source_too_large"
+    return data, None
 
 
 def _public_url_error(url: str, allowed_hosts: list[str]) -> str | None:
@@ -501,25 +544,228 @@ def _sec_filing_document_candidates(source: RawSource) -> list[CandidateSource]:
     return result
 
 
+_DOC_LABEL = re.compile(r"\b(?:documentation|(?:user |product |technical |quick.start )?(?:manual|guide)|"
+                        r"system requirements|feature comparison|plans comparison|comparison chart|specifications)\b", re.I)
+_DOC_PATH = re.compile(r"(?:^|[/_.-])(?:docs|documentation|manuals?|requirements|specifications|"
+                       r"quick[-_]?start|user[-_]?guide|(?:plans?[-_])?comparison(?:[-_]?chart)?|faq)(?:[/_.-]|$)", re.I)
+_NON_DOCUMENT = re.compile(r"(?:^|[/_.-])(?:account|auth|cart|checkout|installer|login|logout|privacy|signup|support-ticket|terms|trial)(?:[/_.-]|$)", re.I)
+_DOCUMENT_ENTRY = re.compile(r"/(?:articles?|guides?|manuals?|topics?|en|knowledge[\w-]*)(?:/|$)", re.I)
+_COMPARISON_LIST = re.compile(r"(?:^|/)(?:best(?:/|-)|top[-_]\d+[-_])|\b(?:\d+\s+best|top\s+\d+)\b", re.I)
+_PDF_INDEX_LABEL = re.compile(r"(?:download\s+)?(?:pdf|download|full text|view document|read more|here)(?:\s+pdf)?", re.I)
+_PDF_INDEX_FILENAME = re.compile(r"\b(?:code|guidance|guidelines?|handbook|manual|policy|requirements?|specifications?|standard|instructions)\b", re.I)
+_PDF_INDEX_NON_CURRENT = re.compile(r"\b(?:change\s*log|draft|errata|archive|superseded|sample|template|addendum)\b", re.I)
+
+
+def _linked_topic_words(value: str) -> set[str]:
+    return {document_topic_word(word) for word in re.findall(r"\b[a-z]{4,}\b", value.casefold())}
+
+
+def is_comparison_list(url: str, title: str) -> bool:
+    return bool(_COMPARISON_LIST.search(urlparse(url).path) or _COMPARISON_LIST.search(title))
+
+
+def documentation_priority(url: str, title: str) -> int:
+    """Recognize actual documentation targets, not installer links or interactive pages."""
+    try:
+        target = urlparse(url)
+        if target.scheme != "https" or not target.hostname or target.username or target.password or target.port not in {None, 443}:
+            return 0
+    except ValueError:
+        return 0
+    if (target.query or target.path.rstrip("/") in {"", "/help", "/help/en", "/en", "/portal/en"}
+            or re.search(r"/(?:collections|categories|sections)/", target.path, re.I)
+            or _NON_DOCUMENT.search(target.path) or is_comparison_list(url, title)):
+        return 0
+    extension = Path(target.path).suffix.lower()
+    if extension not in {"", ".pdf", ".html", ".htm", ".asp", ".aspx"}:
+        return 0
+    has_title = bool(_DOC_LABEL.search(title))
+    has_path = bool(_DOC_PATH.search(target.path) or (
+        extension == ".pdf" and re.search(r"(?:guide|help|manual)\.pdf$", target.path, re.I)
+    ))
+    help_entry = bool(DOCUMENT_HOST.match(target.hostname) and len(target.path.strip("/").split("/")) >= 2
+                      and _DOCUMENT_ENTRY.search(target.path))
+    if not has_title and not has_path and not help_entry:
+        return 0
+    return (4 if extension == ".pdf" else 0) + (3 if has_title else 0) + (2 if has_path else 0) + (4 if help_entry else 0)
+
+
+def linked_document_candidates(
+    sources: list[RawSource], exclude: set[str], limit: int, *, subject_terms: list[set[str]] | None = None,
+) -> list[CandidateSource]:
+    """Follow one hop from retrieved pages to explicitly labeled same-publisher documentation."""
+    if limit <= 0:
+        return []
+    options: list[tuple[int, str, CandidateSource]] = []
+    available = set(exclude)
+    for source in sources:
+        if not source.raw_path or Path(source.raw_path).suffix.lower() not in {".htm", ".html"}:
+            continue
+        if source.metadata.get("mock") or source.metadata.get("fetch_mode") in {"aisa_tavily_extract", "aisa_reddit_comments"}:
+            continue
+        base_url = str(source.metadata.get("final_url") or source.source_url)
+        base = urlparse(base_url)
+        host = (base.hostname or "").removeprefix("www.")
+        if (base.scheme != "https" or not host or is_comparison_list(base_url, source.source_title)
+                or subject_terms and host in {"github.com", "reddit.com", "linkedin.com"}):
+            continue
+        parser = _LinkHTMLParser()
+        try:
+            parser.feed(Path(source.raw_path).read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
+            continue
+        for href, label, heading in parser.contextual_links[:500]:
+            try:
+                target = urlparse(urljoin(base_url, href))
+                same_host = publisher_document_host(target.hostname or "", host)
+                if target.scheme != "https" or not same_host or target.username or target.password or target.port not in {None, 443}:
+                    continue
+            except ValueError:
+                continue
+            # Publisher CMS links can contain literal spaces. Store/fetch the
+            # canonical URL without encoding already escaped path bytes again.
+            url = urlunparse(target._replace(path=quote(target.path, safe="/%:@!$&'()*+,;=-._~"), fragment=""))
+            rank = documentation_priority(url, label)
+            link_title = label
+            indexed_document = False
+            path_words = re.sub(r"[^\w]+|_", " ", unquote(target.path))
+            target_terms = _linked_topic_words(f"{path_words} {label}")
+            if (subject_terms and heading and _PDF_INDEX_LABEL.fullmatch(label) and not target.query
+                    and target.path.casefold().endswith(".pdf") and not _NON_DOCUMENT.search(target.path)
+                    and _PDF_INDEX_FILENAME.search(path_words)
+                    and not _PDF_INDEX_NON_CURRENT.search(f"{path_words} {heading}")):
+                # Index links often say only “PDF”. Use the section title only
+                # if the actual file independently matches a topic word. An
+                # unrelated download below a topical heading cannot qualify.
+                heading_terms = _linked_topic_words(heading)
+                file_terms = _linked_topic_words(re.sub(r"[^\w]+|_", " ", unquote(Path(target.path).stem)))
+                file_terms -= _linked_topic_words("code guidance guidelines handbook manual policy requirements specification standard instructions final full download revised")
+                if any(len(terms & heading_terms) >= 2 and terms & file_terms for terms in subject_terms):
+                    rank = max(rank, 9)
+                    target_terms |= heading_terms
+                    link_title = heading
+                    indexed_document = True
+            # A link discovered on a topical product page is not necessarily
+            # about that product. Named document probes must match the target.
+            if not rank or subject_terms and not any(len(terms & target_terms) >= min(2, len(terms)) for terms in subject_terms if terms):
+                continue
+            key = url.rstrip("/").casefold()
+            if key in available:
+                continue
+            available.add(key)
+            options.append((rank, host, CandidateSource(
+                provider="crawler", url=url, title=(link_title or Path(target.path).name)[:300],
+                publisher=source.publisher or host, source_type="candidate",
+                metadata={"linked_from_url": source.source_url,
+                          **({"indexed_publisher_document": True} if indexed_document else {})},
+            )))
+    ranked = sorted(options, key=lambda item: -item[0])
+    chosen = []
+    hosts: set[str] = set()
+    for _rank, host, candidate in ranked:
+        if host not in hosts:
+            hosts.add(host)
+            chosen.append(candidate)
+    selected_ids = {item.id for item in chosen}
+    return (chosen + [item for _rank, _host, item in ranked if item.id not in selected_ids])[:limit]
+
+
+def linked_publisher_artifacts(
+    sources: list[RawSource], exclude: set[str], limit: int, marked_queries: list[str],
+) -> list[CandidateSource]:
+    """Resolve one explicit citation hop for marked searches. Never use the parent's quote."""
+    kinds = {kind for query in marked_queries if (kind := publisher_artifact_kind(query)) in {"service_pricing", "plan_takeoff"}}
+    if not kinds or limit <= 0:
+        return []
+    ranked = []
+    for source in sources:
+        if not source.raw_path or Path(source.raw_path).suffix.casefold() not in {".htm", ".html"} or source.metadata.get("mock"):
+            continue
+        base_url = str(source.metadata.get("final_url") or source.source_url)
+        base = urlparse(base_url)
+        if base.scheme != "https" or not base.hostname or base.hostname.endswith(("reddit.com", "github.com", "youtube.com")):
+            continue
+        context = f"{source.source_title} {source.text[:12_000]}"
+        for kind in kinds:
+            if kind == "service_pricing" and not (re.search(r"\b(?:court report\w*|depositions?)\b", context, re.I)
+                    and re.search(r"\b(?:rate sheets?|appearance fees?|per page|expedited)\b", context, re.I)):
+                continue
+            if kind == "plan_takeoff" and not (re.search(r"\b(?:takeoff|striping|blueprint)\b", context, re.I)
+                    and publisher_artifact_passage(kind, context) == "plan_measurement"):
+                continue
+            parser = _LinkHTMLParser()
+            try:
+                parser.feed(Path(source.raw_path).read_text(encoding="utf-8", errors="ignore"))
+            except (OSError, ValueError):
+                continue
+            for href, label in parser.links[:600]:
+                try:
+                    target = urlparse(urljoin(base_url, href))
+                    host = (target.hostname or "").removeprefix("www.")
+                    if (target.scheme != "https" or not host or "." not in host or target.username or target.password
+                            or target.port not in {None, 443} or target.query or host.endswith(".local")
+                            or not re.fullmatch(r"[a-z0-9.-]+", host) or re.fullmatch(r"[\d.]+", host)):
+                        continue
+                except ValueError:
+                    continue
+                url = urlunparse(target._replace(fragment=""))
+                if url.rstrip("/").casefold() in exclude or is_artifact_editorial(url):
+                    continue
+                same_publisher = publisher_document_host(host, base.hostname)
+                explicit = is_publisher_artifact(kind, url, label, target.path.replace("-", " "))
+                if kind == "service_pricing" and not same_publisher and re.search(r"[/_-](?:rate-sheet|rates|pricing|rates-fees)(?:[./_-]|$)", target.path, re.I):
+                    # An attributed link such as "Double D Reporting" may
+                    # name the provider instead of repeating the page title.
+                    explicit = explicit or bool(re.search(r"\breport\w*\b", label, re.I))
+                self_product_home = (kind == "plan_takeoff" and same_publisher and not target.path.strip("/")
+                                     and re.sub(r"[^a-z0-9]", "", label.casefold()) == host.split(".")[0].replace("-", ""))
+                if explicit or self_product_home:
+                    ranked.append((2 if explicit else 1, host, url, label, source.source_url))
+    results, seen = [], set()
+    for _rank, host, url, label, parent in sorted(ranked, key=lambda item: -item[0]):
+        if host in seen:
+            continue
+        seen.add(host)
+        results.append(CandidateSource(provider="crawler", url=url, title=(label or url)[:300], publisher=host,
+                                       source_type="candidate", metadata={"linked_from_url": parent, "publisher_artifact_referral": True}))
+        if len(results) >= limit:
+            break
+    return results
+
+
 class _LinkHTMLParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.links: list[tuple[str, str]] = []
+        self.contextual_links: list[tuple[str, str, str]] = []
         self._href: str | None = None
         self._label: list[str] = []
+        self._heading_tag: str | None = None
+        self._heading_text: list[str] = []
+        self._heading = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._heading_tag = tag
+            self._heading_text = []
         if tag == "a":
             self._href = dict(attrs).get("href")
             self._label = []
 
     def handle_data(self, data: str) -> None:
+        if self._heading_tag:
+            self._heading_text.append(data)
         if self._href:
             self._label.append(data)
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == self._heading_tag:
+            self._heading = " ".join("".join(self._heading_text).split())[:300]
+            self._heading_tag = None
         if tag == "a" and self._href:
-            self.links.append((self._href, " ".join("".join(self._label).split())))
+            label = " ".join("".join(self._label).split())
+            self.links.append((self._href, label))
+            self.contextual_links.append((self._href, label, self._heading))
             self._href = None
             self._label = []
 
@@ -530,22 +776,39 @@ class _ReadableHTMLParser(HTMLParser):
         self._skip = 0
         self._chunks: list[str] = []
         self._link_href: str | None = None
+        self._table_row: int | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"script", "style", "noscript", "svg"}:
             self._skip += 1
             return
+        if self._skip:
+            return
         if tag == "a":
             self._link_href = dict(attrs).get("href")
-        if tag in {"title", "h1", "h2", "h3", "p", "li", "tr", "th", "td", "button", "label", "option", "div", "section"}:
+        if tag == "tr":
+            self._table_row = 0
+            self._chunks.append("\n")
+        elif self._table_row is not None:
+            if tag in {"th", "td"}:
+                if self._table_row:
+                    self._chunks.append("|")
+                self._table_row += 1
+        elif tag in {"title", "h1", "h2", "h3", "p", "li", "button", "label", "option", "div", "section"}:
             self._chunks.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"script", "style", "noscript", "svg"} and self._skip:
             self._skip -= 1
+            return
+        if self._skip:
+            return
         if tag == "a":
             self._link_href = None
-        if tag in {"title", "h1", "h2", "h3", "p", "li", "tr", "th", "td", "button", "label", "option", "div", "section"}:
+        if tag == "tr":
+            self._table_row = None
+            self._chunks.append("\n")
+        elif self._table_row is None and tag in {"title", "h1", "h2", "h3", "p", "li", "button", "label", "option", "div", "section"}:
             self._chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -570,7 +833,7 @@ class _ReadableHTMLParser(HTMLParser):
 def _curl_fetch(url: str, user_agent: str) -> tuple[bytes, str] | None:
     try:
         result = subprocess.run(
-            ["curl", "--max-redirs", "0", "-sS", "-A", user_agent, url],
+            ["curl", "--compressed", "--max-redirs", "0", "--write-out", "\n%{http_code}", "-sS", "-A", user_agent, url],
             check=False,
             capture_output=True,
             timeout=20,
@@ -579,6 +842,9 @@ def _curl_fetch(url: str, user_agent: str) -> tuple[bytes, str] | None:
         return None
     if result.returncode != 0 or not result.stdout:
         return None
+    body, _, status = result.stdout.rpartition(b"\n")
+    if not body or not re.fullmatch(rb"2\d{2}", status):
+        return None
     content_type = (
         "application/pdf"
         if url.lower().endswith(".pdf")
@@ -586,7 +852,7 @@ def _curl_fetch(url: str, user_agent: str) -> tuple[bytes, str] | None:
         if url.lower().endswith((".json", ".geojson"))
         else "text/html"
     )
-    return result.stdout, content_type
+    return body, content_type
 
 
 def _browser_fetch(url: str, user_agent: str, allowed_hosts: list[str]) -> tuple[bytes, str, str | None] | None:
@@ -653,6 +919,41 @@ def _open_url(request: Request, timeout: int):
     return build_opener(_RejectRedirects()).open(request, timeout=timeout)
 
 
+def _canonical_slash_target(url: str, location: str) -> str | None:
+    # Public search engines often strip the trailing slash. A retry may change
+    # exactly that character, but cannot change the origin or the resource.
+    if not location or any(ord(char) <= 32 or char == "\\" for char in location):
+        return None
+    try:
+        before = urlparse(url)
+        destination = urljoin(url, location)
+        after = urlparse(destination)
+    except ValueError:
+        return None
+    if before.scheme != "https" or (before.scheme, before.netloc, before.params, before.query, before.fragment) != (
+        after.scheme, after.netloc, after.params, after.query, after.fragment,
+    ):
+        return None
+    shorter = min((before.path, after.path), key=len)
+    longer = max((before.path, after.path), key=len)
+    if not shorter.startswith("/") or shorter.endswith("/") or longer != f"{shorter}/":
+        return None
+    return destination
+
+
+def _open_public_document(request: Request, timeout: int):
+    try:
+        return _open_url(request, timeout)
+    except HTTPError as exc:
+        location = exc.headers.get("location", "") if exc.headers is not None else ""
+        target = _canonical_slash_target(request.full_url, location) if exc.code in {301, 308} else None
+        if not target:
+            raise
+        exc.close()
+    # _open_url still rejects redirects, including on the single retry.
+    return _open_url(Request(target, headers=dict(request.header_items())), timeout)
+
+
 def _is_blocked_response(text: str) -> bool:
     lower = text.lower()
     blocked_markers = [
@@ -664,6 +965,67 @@ def _is_blocked_response(text: str) -> bool:
         "your request originates from an undeclared automated tool",
     ]
     return any(marker in lower for marker in blocked_markers)
+
+
+def _reddit_thread_id(url: str) -> str | None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"reddit.com", "www.reddit.com", "old.reddit.com"}:
+        return None
+    match = re.match(r"^/r/[a-z0-9_]+/comments/([a-z0-9]+)(?:/|$)", parsed.path.lower())
+    return match.group(1) if match else None
+
+
+def _reddit_own_paragraphs(body: object) -> list[str]:
+    if not isinstance(body, str) or body.strip() in {"[removed]", "[deleted]"}:
+        return []
+    # Quoted Markdown can be somebody else's account. Keep uninterrupted
+    # portions of the author's own text, separated by a paragraph boundary.
+    return [part.strip() for part in re.split(r"(?m)^\s*>[^\n]*(?:\n|$)|\n\s*\n", body[:4000]) if part.strip()]
+
+
+def _reddit_children(value: object) -> list:
+    if isinstance(value, list):
+        return value[:32]
+    if isinstance(value, dict):
+        listing = value.get("data") if isinstance(value.get("data"), dict) else value
+        children = listing.get("children")
+        if isinstance(children, list):
+            return children[:32]
+    return []
+
+
+def _reddit_discussion_paragraphs(nodes: object, thread_id: str) -> list[str]:
+    # Walk the reply listings supplied by the provider. This never selects a
+    # per-comment URL to fetch or spends any additional source budget.
+    pending = deque((item, 0) for item in _reddit_children(nodes)[:18])
+    seen: set[str] = set()
+    paragraphs: list[str] = []
+    count = 0
+    for _ in range(128):
+        if not pending or count >= 32:
+            break
+        item, depth = pending.popleft()
+        if not isinstance(item, dict):
+            continue
+        comment = item.get("data") if isinstance(item.get("data"), dict) else item
+        permalink = comment.get("permalink")
+        if isinstance(permalink, str) and permalink and _reddit_thread_id(urljoin("https://www.reddit.com", permalink)) != thread_id:
+            continue
+        ident = str(comment.get("id") or comment.get("name") or "").lower().removeprefix("t1_")
+        if ident and ident in seen:
+            continue
+        if ident:
+            seen.add(ident)
+        if depth < 3:
+            pending.extend((child, depth + 1) for child in _reddit_children(comment.get("replies")))
+        author = str(comment.get("author") or "").casefold()
+        if author in {"automoderator", "[deleted]"} or comment.get("stickied") is True or comment.get("collapsed") is True:
+            continue
+        own = _reddit_own_paragraphs(comment.get("body"))
+        if own:
+            count += 1
+            paragraphs.extend(own)
+    return paragraphs
 
 
 def _drop_reason(text: str, *, raw_data: bytes | None = None, http_status: int | None = None) -> str | None:
@@ -679,6 +1041,15 @@ def _drop_reason(text: str, *, raw_data: bytes | None = None, http_status: int |
         return "rate_limited"
     if not text.strip():
         return "empty_text"
+    normalized = " ".join(lower.replace("’", "'").split())
+    if len(normalized) <= 600 and (re.search(r"\b(?:site|website) (?:is |is currently )?(?:undergoing maintenance|under maintenance)\b",
+                                            normalized)
+                                   or ("maintenance mode is on" in normalized and "site will be available soon" in normalized)):
+        return "maintenance_page"
+    if ("complete the challenge below" in normalized and "let us know you're a real person" in normalized) or (
+        "checking your browser before accessing" in normalized and "enable javascript and cookies" in normalized
+    ):
+        return "interstitial_response"
     if _is_blocked_response(text):
         return "blocked_response"
     if len(text.strip()) < 40:

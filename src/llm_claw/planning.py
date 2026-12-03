@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from llm_claw.models import AcquisitionTask, PlannedQuery
+from llm_claw.publisher_artifacts import publisher_artifact_kind
 
 
 class DataNeedPlanner:
@@ -15,11 +16,20 @@ class QueryPlanner:
         if task.domain == "commercial_discovery" and task.task_type == "candidate_buyer_discovery":
             return _candidate_buyer_queries(task)
         if task.domain == "commercial_discovery":
-            return [
-                PlannedQuery(text=need, data_need=need, freshness=task.freshness)
-                for need in data_needs
-                if need.strip()
-            ][:20]
+            documentation = set(task.source_policy.primary_document_queries)
+            queries = []
+            for need in data_needs:
+                if not need.strip():
+                    continue
+                marked = need in documentation
+                authority = re.search(r"\bsite:([a-z](?:[a-z0-9.-]*[a-z0-9])?\.gov)\s*$", need, re.I) if marked else None
+                if marked and not authority and publisher_artifact_kind(need) in {
+                    "publisher_audio_submission_check", "carrier_delivery_exception",
+                }:
+                    authority = re.search(r"\bsite:(acx\.com|tforcefreight\.com)\s*$", need, re.I)
+                queries.append(PlannedQuery(text=need, data_need=need, freshness="any" if marked else task.freshness,
+                                            include_domains=[authority[1].casefold()] if authority else []))
+            return queries[:20]
 
         entity = task.entity.display_name
         city = task.entity.city

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator
@@ -26,6 +26,7 @@ ProviderName = Literal[
     "aisa_twitter",
     "aisa_apollo_people",
     "aisa_tavily",
+    "aisa_exa",
     "aisa_scholar",
     "aisa_jina_rerank",
     "aisa_similarweb",
@@ -57,6 +58,13 @@ class SourcePolicy(BaseModel):
     require_citations: bool = True
     require_raw_source_fetch: bool = True
     max_sources: int = Field(default=50, ge=1, le=200)
+    linked_document_budget: int = Field(default=0, ge=0, le=2)
+    search_publisher_documents: bool = False
+    discussion_fetch_budget: int = Field(default=0, ge=0, le=2)
+    discussion_queries: list[str] = Field(default_factory=list, max_length=4)
+    primary_document_queries: list[str] = Field(default_factory=list, max_length=4)
+    reopen_document_urls: list[str] = Field(default_factory=list, max_length=2)
+    reopen_document_quotes: dict[str, Annotated[str, Field(min_length=25, max_length=400)]] = Field(default_factory=dict, max_length=2)
 
 
 class SourceLane(BaseModel):
@@ -102,6 +110,7 @@ class PlannedQuery(BaseModel):
     text: str
     data_need: str
     freshness: str = "latest"
+    include_domains: list[str] = Field(default_factory=list, max_length=2)
 
 
 class CandidateSource(BaseModel):
