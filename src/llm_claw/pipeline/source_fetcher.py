@@ -15,11 +15,12 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlunparse
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from llm_claw import native
 from llm_claw.config import Settings
 from llm_claw.models import CandidateSource, ProviderName, RawSource, SourceFetchDiagnostic
 from llm_claw.providers.aisa_client import AIsaClient
@@ -96,6 +97,18 @@ class SourceFetcher:
         return sources, diagnostics
 
     def _fetch_one(self, candidate: CandidateSource, allowed_providers: set[ProviderName]) -> tuple[RawSource | None, SourceFetchDiagnostic]:
+        try:
+            source, diagnostic = self._acquire(candidate, allowed_providers)
+            if source and source.raw_path and diagnostic.fetch_mode != "mock":
+                source.metadata["parser_runtime"] = native.parser_name(Path(source.raw_path))
+                if diagnostic.fetch_mode == "browser":
+                    source.metadata["browser_engine"] = os.getenv("CLAW_BROWSER_ENGINE", "chromium")
+            return source, diagnostic
+        except native.NativeError as exc:
+            mode = "browser" if "obscura" in str(exc) or "browser" in str(exc) else "rust"
+            return None, _diagnostic(candidate, status="failed", fetch_mode=mode, drop_reason=str(exc))
+
+    def _acquire(self, candidate: CandidateSource, allowed_providers: set[ProviderName]) -> tuple[RawSource | None, SourceFetchDiagnostic]:
         if candidate.url.startswith("mock://"):
             source = self._mock_source(candidate)
             return source, _diagnostic(candidate, status="fetched", fetch_mode="mock", raw_path=source.raw_path, text_length=len(source.text), bytes=len(source.text.encode("utf-8")))
@@ -184,13 +197,28 @@ class SourceFetcher:
         error: str | None = None
         allow_browser = os.getenv("CLAW_ENABLE_BROWSER_FETCH") == "1" and not candidate.metadata.get("documentation_parent_url") and not candidate.metadata.get("linked_from_url")
         try:
-            with _open_public_document(request, timeout=15) as response:
-                data = response.read(self.settings.source_max_bytes + 1)
-                content_type = response.headers.get("content-type", "")
-                content_encoding = response.headers.get("content-encoding", "")
-                http_status = getattr(response, "status", None)
-                final_url = response.geturl()
+            if native.use_http():
+                fetch_mode = "rust_http"
+                data, content_type, content_encoding, http_status, final_url = native.fetch(
+                    candidate.url, self.settings.source_allowed_hosts, user_agent, self.settings.source_max_bytes)
+                if not 200 <= http_status < 300:
+                    return None, _diagnostic(candidate, status="dropped", fetch_mode=fetch_mode,
+                                             http_status=http_status, final_url=final_url,
+                                             drop_reason="http_status_not_allowed", bytes=len(data))
+            else:
+                with _open_public_document(request, timeout=15) as response:
+                    data = response.read(self.settings.source_max_bytes + 1)
+                    content_type = response.headers.get("content-type", "")
+                    content_encoding = response.headers.get("content-encoding", "")
+                    http_status = getattr(response, "status", None)
+                    final_url = response.geturl()
         except Exception as exc:
+            if fetch_mode == "rust_http" or isinstance(exc, native.NativeError):
+                reason = str(exc) if isinstance(exc, native.NativeError) else "rust_fetch_failed"
+                return None, _diagnostic(candidate, status="failed", fetch_mode=fetch_mode, drop_reason=reason)
+            if isinstance(exc, HTTPError) and exc.code in {401, 403, 429}:
+                return None, _diagnostic(candidate, status="dropped", fetch_mode=fetch_mode,
+                                         http_status=exc.code, drop_reason="http_status_not_allowed")
             error = str(exc)
             fetched = _curl_fetch(candidate.url, user_agent)
             if not fetched:
@@ -223,6 +251,8 @@ class SourceFetcher:
         digest, suffix, path, text = self._persist_response(candidate, data, content_type)
         drop_reason = _drop_reason(text, raw_data=data, http_status=http_status)
         no_replay = {"interstitial_response", "maintenance_page"}
+        if native.use_http() or os.getenv("CLAW_BROWSER_ENGINE") == "obscura":
+            no_replay.update({"blocked_response", "rate_limited", "http_404"})
         if drop_reason and drop_reason not in no_replay and fetch_mode == "http":
             curl_retry = _curl_fetch(candidate.url, user_agent)
             if curl_retry:
@@ -230,7 +260,7 @@ class SourceFetcher:
                 fetch_mode = "curl"
                 digest, suffix, path, text = self._persist_response(candidate, data, content_type)
                 drop_reason = _drop_reason(text, raw_data=data, http_status=http_status)
-        if drop_reason and drop_reason not in no_replay and fetch_mode != "node":
+        if drop_reason and drop_reason not in no_replay and fetch_mode not in {"node", "rust_http"}:
             node_retry = _node_fetch(candidate.url, user_agent)
             if node_retry:
                 data, content_type = node_retry
@@ -242,9 +272,11 @@ class SourceFetcher:
             if browser:
                 data, content_type, final_url = browser
                 fetch_mode = "browser"
+                if len(data) > self.settings.source_max_bytes:
+                    return None, _diagnostic(candidate, status="dropped", fetch_mode=fetch_mode, drop_reason="source_too_large", bytes=len(data))
                 digest, suffix, path, text = self._persist_response(candidate, data, content_type)
                 drop_reason = _drop_reason(text, raw_data=data, http_status=http_status)
-        if drop_reason and drop_reason != "maintenance_page" and fetch_mode not in {"aisa_tavily_extract", "aisa_reddit_comments"}:
+        if drop_reason and (drop_reason not in no_replay or drop_reason == "interstitial_response") and fetch_mode not in {"aisa_tavily_extract", "aisa_reddit_comments"}:
             # A browser challenge is not the document. Use the authorized public
             # post API if configured; don't retry the challenge through another client.
             fallback = (self._aisa_reddit_thread(candidate, allowed_providers) if drop_reason == "interstitial_response"
@@ -482,6 +514,10 @@ def _public_url_error(url: str, allowed_hosts: list[str]) -> str | None:
 
 
 def _extract_file_text(path: Path, data: bytes) -> str:
+    return native.extract(path, data, _python_file_text)
+
+
+def _python_file_text(path: Path, data: bytes) -> str:
     if path.suffix.lower() == ".pdf":
         if data.lstrip().lower().startswith((b"<html", b"<!doctype html")):
             return _html_to_text(data.decode("utf-8", errors="ignore"))
@@ -883,26 +919,53 @@ def _curl_fetch(url: str, user_agent: str) -> tuple[bytes, str] | None:
     return body, content_type
 
 
+_BROWSER_SLOTS = BoundedSemaphore(2)
+
+
+def _connect_browser(chromium):
+    engine = os.getenv("CLAW_BROWSER_ENGINE", "chromium")
+    if engine == "chromium":
+        return chromium.launch(headless=True)
+    if engine != "obscura":
+        raise native.NativeError("unsupported_browser_engine")
+    token = os.getenv("OBSCURA_CDP_TOKEN")
+    port = os.getenv("CLAW_OBSCURA_PORT", "9222")
+    if not token or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise native.NativeError("invalid_obscura_config")
+    # Connect directly to loopback, without HTTP discovery or a caller-provided endpoint.
+    return chromium.connect_over_cdp(f"ws://127.0.0.1:{port}",
+                                     headers={"Authorization": f"Bearer {token}"}, timeout=5000)
+
+
 def _browser_fetch(url: str, user_agent: str, allowed_hosts: list[str]) -> tuple[bytes, str, str | None] | None:
+    if _public_url_error(url, allowed_hosts):
+        return None
     try:
         from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
-            page = browser.new_page(user_agent=user_agent)
-            page.route(
-                "**/*",
-                lambda route: route.abort()
-                if _public_url_error(route.request.url, allowed_hosts)
-                else route.continue_(),
-            )
-            response = page.goto(url, wait_until="networkidle", timeout=30000)
-            html = page.content()
-            final_url = page.url
-            content_type = response.headers.get("content-type", "text/html") if response else "text/html"
-            browser.close()
-            return html.encode("utf-8"), content_type, final_url
+        with _BROWSER_SLOTS, sync_playwright() as playwright:
+            browser = _connect_browser(playwright.chromium)
+            try:
+                context = browser.new_context(user_agent=user_agent, service_workers="block", accept_downloads=False)
+                try:
+                    context.route("**/*", lambda route: route.abort()
+                                  if route.request.method not in {"GET", "HEAD"}
+                                  or _public_url_error(route.request.url, allowed_hosts)
+                                  else route.continue_())
+                    page = context.new_page()
+                    response = page.goto(url, wait_until="networkidle", timeout=30000)
+                    if not response or not response.ok or _public_url_error(page.url, allowed_hosts):
+                        return None
+                    return page.content().encode("utf-8"), "text/html", page.url
+                finally:
+                    context.close()
+            finally:
+                browser.close()
+    except native.NativeError:
+        raise
     except Exception:
+        if os.getenv("CLAW_BROWSER_ENGINE") == "obscura":
+            raise native.NativeError("obscura_unavailable") from None
         return None
 
 

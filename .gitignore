@@ -6,5 +6,6 @@ __pycache__/
 *.egg-info/
 .env
 build/
+/target/
 tmp/*
 !tmp/.gitkeep

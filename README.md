@@ -1,5 +1,8 @@
 # LLM-CLAW
 
+**Opt-in Rust worker:** [setup, Obscura, shadow evaluation and release gates](docs/NATIVE.md).
+Python remains the default. No new services are required for existing deployments.
+
 When used with NOX, LLM-CLAW is an observer only. `observer-output/2.0` binds
 decision-grade quotations to immutable raw-source hashes and exact text spans;
 confidence and provider agreement do not grant authority.

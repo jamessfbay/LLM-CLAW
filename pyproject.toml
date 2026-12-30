@@ -16,6 +16,7 @@ dependencies = [
 dev = ["pytest>=8.0"]
 http = ["fastapi>=0.111", "uvicorn>=0.30"]
 pdf = ["pypdf>=4.0"]
+browser = ["playwright>=1.48,<2"]
 llm = ["openai>=1.0"]
 
 [project.scripts]

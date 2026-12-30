@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import re
 import time
-from collections import deque
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qsl, unquote, urldefrag, urlparse
 
+from llm_claw import native
 from llm_claw.config import Settings
 from llm_claw.models import (
     AcquisitionTask,
@@ -276,13 +277,22 @@ class DataAcquisitionEngine:
 
         source_by_id = {source.id: source for source in extracted_sources}
         verified_claim_ids = {note.claim_id for note in verification_notes if note.support_level == "full"}
+        offsets = {}
+        if native.mode() != "python":
+            by_source = defaultdict(list)
+            for item in claims:
+                if item.source_id in source_by_id:
+                    by_source[item.source_id].append(item)
+            for source_id, items in by_source.items():
+                positions = native.quote_offsets(source_by_id[source_id].text, [c.evidence_text for c in items])
+                offsets.update((id(c), pos) for c, pos in zip(items, positions, strict=True))
         evidence: list[EvidenceItem] = []
         for claim in claims:
             source = source_by_id.get(claim.source_id)
             if not source:
                 continue
             verified = claim.id in verified_claim_ids
-            quote_start = source.text.find(claim.evidence_text)
+            quote_start = offsets[id(claim)] if offsets else source.text.find(claim.evidence_text)
             quote_end = quote_start + len(claim.evidence_text) if quote_start >= 0 else None
             evidence.append(
                 EvidenceItem(

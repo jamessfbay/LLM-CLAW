@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
@@ -14,8 +15,37 @@ from llm_claw.rpc import (
     RpcError,
     _response,
     _validate_request,
+    invoke,
     serve,
 )
+
+
+@pytest.mark.skipif(not os.getenv("CLAW_RUST_BIN"), reason="build native worker first")
+def test_native_rpc_pack_export_and_replay(tmp_path, monkeypatch):
+    from llm_claw.api import export_for_llm_kg
+    from llm_claw.models import EvidencePack
+
+    fixture = Path("tests/fixtures/staff_report.html").resolve()
+    monkeypatch.setenv("CLAW_RUNTIME", "rust")
+    monkeypatch.setenv("LLM_CLAW_SOURCE_FILE_ROOTS", str(fixture.parent))
+    payload = {
+        "entity": {"project_name": "156 California Avenue", "city": "Palo Alto"},
+        "data_needed": ["planning status"],
+        "provider_policy": {"allowed_providers": ["crawler"]},
+        "seed_sources": [{"provider": "crawler", "title": "Planning Commission Staff Report",
+                          "url": fixture.as_uri(), "is_official": True}],
+    }
+    request = rpc_request(payload=payload)
+    first = invoke(request, tmp_path)
+    assert not first.replayed
+    output = first.reply.output
+    assert Path(output["artifact_path"]).is_file()
+    pack = EvidencePack.model_validate(output)
+    assert pack.evidence and pack.evidence[0].decision_grade
+    exported = export_for_llm_kg(pack)
+    assert exported["claims"][0]["evidence_ids"]
+    monkeypatch.setattr("llm_claw.rpc.run_task", lambda *_a, **_kw: pytest.fail("duplicate execution"))
+    assert invoke(request, tmp_path).replayed
 
 
 def rpc_request(**overrides):
