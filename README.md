@@ -44,6 +44,21 @@ Evidence Packs are always persisted under `.llm_claw/evidence_packs/`. When `exp
 
 For government sites that return CDN block pages, source acquisition retries Python HTTP, curl, a dependency-free Node fetch fallback, and optionally Playwright when `CLAW_ENABLE_BROWSER_FETCH=1`. Every attempt remains visible in `source_fetch_diagnostics`.
 
+### FinQA evidence probe (development only)
+
+Use Python 3.11+ and a local FinQA JSON array. Supply the trusted lowercase
+SHA256 of the exact file bytes. No network or package installation is needed.
+
+```bash
+printf '%s\n' '{"indices":[2,0,2]}' | python3 -I tools/dev_probe_source.py "$DATASET_PATH" "$SHA256"
+```
+
+The single JSON response contains `dataset` (the verified pin), `requests`
+(`question` from `qa.question`, `pre_text`, `post_text`, `table` only), and aligned
+`references` (`index`, `sha256`). Zero-based indices retain order and duplicates.
+Each reference hashes the compact, sorted-key, ASCII-escaped JSON request.
+Errors exit nonzero with a diagnostic on stderr and no response on stdout.
+
 ### NOX Runtime Protocol
 
 `run` and `export-kg` support the optional NOX v1 harness protocol:
