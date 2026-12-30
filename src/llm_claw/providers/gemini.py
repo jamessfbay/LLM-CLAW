@@ -52,6 +52,7 @@ class GeminiProvider:
             model=self.settings.gemini_model,
             prompt_version=self.prompt_version,
             usage=_usage(payload),
+            receipt=ProviderTrace.model_receipt(payload),
         )
 
     def _generate_content(self, prompt: str) -> dict[str, Any]:
@@ -137,6 +138,7 @@ class GeminiProvider:
             model=self.settings.gemini_model,
             prompt_version="youtube-source-analysis/1",
             usage=_usage(payload),
+            receipt=ProviderTrace.model_receipt(payload),
         )
 
     def analyze_youtube_candidate(

@@ -46,6 +46,13 @@ def test_native_rpc_pack_export_and_replay(tmp_path, monkeypatch):
     assert exported["claims"][0]["evidence_ids"]
     monkeypatch.setattr("llm_claw.rpc.run_task", lambda *_a, **_kw: pytest.fail("duplicate execution"))
     assert invoke(request, tmp_path).replayed
+    with monkeypatch.context() as patch:
+        patch.setenv("CLAW_VERIFICATION", "strict")
+        with pytest.raises(RpcError, match="policy or artifact changed"):
+            invoke(request, tmp_path)
+    Path(pack.raw_sources[0].raw_path).write_bytes(b"changed")
+    with pytest.raises(RpcError, match="policy or artifact changed"):
+        invoke(request, tmp_path)
 
 
 def rpc_request(**overrides):

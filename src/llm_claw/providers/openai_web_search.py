@@ -53,6 +53,7 @@ class OpenAIWebSearchProvider:
             prompt_version=(self.document_prompt_version if primary_document else
                             "source-discussion/1" if query.text in task.source_policy.discussion_queries else self.prompt_version),
             usage=_usage(payload.get("usage")),
+            receipt=ProviderTrace.model_receipt(payload),
         )
 
     def _responses_request(self, prompt: str, *, require_search: bool = False) -> dict[str, Any]:

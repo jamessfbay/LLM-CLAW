@@ -14,6 +14,8 @@ class ProviderRouter:
 
         if "search_api" in allowed:
             selected.append("search_api")
+        if "perplexity" in allowed:
+            selected.append("perplexity")
         if "openai_web_search" in allowed:
             selected.append("openai_web_search")
         if "aisa_reddit" in allowed and self.settings.aisa_reddit_max_queries > 0:

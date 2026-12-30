@@ -83,7 +83,7 @@ pub fn invoke(root: &Path, req: Value) -> Result<Value> {
         return Err("invalid_input_hash");
     }
     let payload = req.payload.unwrap_or(c.input);
-    let payload_hash = hash(&serde_json::to_vec(&payload).unwrap());
+    let payload_hash = hash(&serde_json::to_vec(&(&payload, crate::truth::policy()?)).unwrap());
     runtime::locked(&root.join("rpc_operations"), &c.idempotency_key, |path| {
         let old = path.exists();
         let output = if old {
@@ -103,6 +103,7 @@ pub fn invoke(root: &Path, req: Value) -> Result<Value> {
             if stored != artifact {
                 return Err("artifact_changed");
             }
+            crate::pack::verify_replay(&stored, root)?;
             output.clone()
         } else {
             let ctx = json!({"run_id":c.run_id,"input_hash":c.input_hash,"permission_profile":{"network_access":true}});

@@ -18,9 +18,6 @@ class DataNormalizer:
 
 class ConfidenceScorer:
     def score(self, base_confidence: float, source_type: str, verified: bool) -> float:
-        score = base_confidence
-        if source_type in {"official_html", "official_pdf", "government_api", "local_pdf", "local_html"}:
-            score += 0.18
-        if verified:
-            score += 0.12
-        return max(0.0, min(1.0, round(score, 2)))
+        # Extraction score only. Neither a caller-supplied type nor quote
+        # presence is independent confirmation of the claim.
+        return max(0.0, min(1.0, base_confidence))

@@ -9,9 +9,12 @@ from llm_claw.models import ProviderName
 
 
 class Settings(BaseModel):
+    # Test-only, never read from request data or the process environment.
+    simulation: bool = False
+    network_access: bool = True
     workspace: Path = Field(default_factory=lambda: Path.cwd())
     provider_allowlist: list[ProviderName] = Field(
-        default_factory=lambda: ["mock", "search_api", "openai_web_search", "crawler", "claude"]
+        default_factory=lambda: ["search_api", "openai_web_search", "crawler"]
     )
     require_raw_source_fetch: bool = True
     cache_dir: Path | None = None
@@ -49,6 +52,11 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def default_file_root_to_workspace(self) -> "Settings":
+        if self.simulation:
+            self.workspace = self.workspace / ".simulation"
+            self.provider_allowlist = ["mock", "crawler"]
+        else:
+            self.provider_allowlist = [p for p in self.provider_allowlist if p != "mock"]
         if not self.source_file_roots:
             self.source_file_roots = [self.workspace.resolve()]
         return self
@@ -65,7 +73,7 @@ class Settings(BaseModel):
         file_roots = [Path(item).expanduser().resolve() for item in os.getenv("LLM_CLAW_SOURCE_FILE_ROOTS", "").split(os.pathsep) if item]
         return cls(
             workspace=resolved_workspace,
-            provider_allowlist=providers or ["mock", "search_api", "openai_web_search", "crawler", "claude"],
+            provider_allowlist=providers or ["search_api", "openai_web_search", "crawler"],
             require_raw_source_fetch=require_raw,
             cache_dir=Path(cache_dir) if cache_dir else resolved_workspace / ".llm_claw" / "cache",
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),

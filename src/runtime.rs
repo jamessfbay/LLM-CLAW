@@ -63,6 +63,32 @@ pub fn execute(root: &Path, data: Value, export: bool, ctx: Option<&Value>) -> R
     Ok(out)
 }
 
+fn quality(out: &Value, export: bool) -> Result<(&'static str, Value)> {
+    let rows = out["evidence"].as_array().ok_or("invalid_artifact")?;
+    let pending = rows
+        .iter()
+        .filter(|e| {
+            (export && e["review_state"] != "auto_accepted")
+                || (!export
+                    && out["structured_data"]["execution_mode"] == "strict"
+                    && e["verification"]["independently_verified"] != true)
+        })
+        .count();
+    let missing = out["missing_data"]
+        .as_array()
+        .ok_or("invalid_artifact")?
+        .len();
+    let status = if !rows.is_empty() && pending == 0 && missing == 0 {
+        "succeeded"
+    } else {
+        "insufficient"
+    };
+    Ok((
+        status,
+        json!({"evidence_count":rows.len()-pending,"pending_review_count":pending,"missing_data_count":missing}),
+    ))
+}
+
 pub fn stream(
     root: &Path,
     data: Value,
@@ -115,6 +141,7 @@ pub fn stream(
                 export,
                 &ctx["tenant_context"],
                 &ctx["permission_profile"],
+                crate::truth::policy()?,
             ))
             .unwrap(),
         );
@@ -129,17 +156,34 @@ pub fn stream(
             let path = old["output"]["artifact_path"]
                 .as_str()
                 .ok_or("missing_artifact")?;
+            let path = Path::new(path);
+            let kind = if export {
+                "kg_exports"
+            } else {
+                "evidence_packs"
+            };
+            let rid = old["output"]["request_id"]
+                .as_str()
+                .filter(|s| crate::valid_id(s))
+                .ok_or("invalid_receipt")?;
+            if path.is_symlink() || path != root.join(kind).join(format!("{rid}.json")) {
+                return Err("invalid_receipt");
+            }
             let bytes = fs::read(path).map_err(|_| "missing_artifact")?;
             if hash(&bytes) != old["artifact_sha256"] {
                 return Err("artifact_changed");
             }
-            emit(
-                "step.completed",
-                old["status"].as_str().ok_or("invalid_status")?,
-                old["output"].clone(),
-                json!({"replayed":true}),
-                None,
-            );
+            let stored: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_artifact")?;
+            if export {
+                if pack::export(&data, root)? != stored {
+                    return Err("artifact_changed");
+                }
+            } else {
+                pack::verify_replay(&stored, root)?;
+            }
+            let (state, mut counts) = quality(&stored, export)?;
+            counts["replayed"] = json!(true);
+            emit("step.completed", state, old["output"].clone(), counts, None);
             return Ok(());
         }
         let started = now();
@@ -151,17 +195,7 @@ pub fn stream(
             None,
         );
         let out = execute(root, data, export, Some(ctx))?;
-        let count = out["evidence"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| !export || e["review_state"] == "auto_accepted")
-            .count();
-        let state = if count > 0 && out["missing_data"].as_array().is_some_and(Vec::is_empty) {
-            "succeeded"
-        } else {
-            "insufficient"
-        };
+        let (state, counts) = quality(&out, export)?;
         let mut refs = json!({"request_id":out["request_id"],"artifact_path":out["artifact_path"]});
         for (k, array, field) in [
             ("fetch_attempt_ids", "source_fetch_diagnostics", "id"),
@@ -184,16 +218,10 @@ pub fn stream(
             "artifact.created",
             state,
             refs.clone(),
-            json!({"evidence_count":count}),
+            counts.clone(),
             None,
         );
-        emit(
-            "step.completed",
-            state,
-            refs,
-            json!({"evidence_count":count,"missing_data_count":out["missing_data"].as_array().map_or(0,Vec::len)}),
-            None,
-        );
+        emit("step.completed", state, refs, counts, None);
         Ok(())
     });
     if let Err(e) = res {

@@ -10,6 +10,7 @@ from llm_claw.config import Settings
 from llm_claw.merge import merge_evidence_packs
 from llm_claw.models import EvidencePack
 from llm_claw.providers import list_provider_statuses
+from llm_claw.receipt_integrity import fingerprint, snapshot
 from llm_claw.runtime_protocol import (
     OperationReceiptStore,
     RuntimeEmitter,
@@ -124,13 +125,16 @@ def _runtime(args, workspace: Path):
 
 def _run_streamed(args, workspace: Path) -> None:
     command, emitter, receipts = _runtime(args, workspace)
+    signature = fingerprint(json.loads(Path(args.task_json).read_bytes()), command.permission_profile.model_dump(mode="json"))
     receipt = receipts.begin(command)
     if receipt.status in {"succeeded", "insufficient"}:
+        if receipt.output.get("integrity") != snapshot(workspace, receipt.output["request_id"], signature, replay=True):
+            raise ValueError("receipt_changed")
         emitter.emit("step.completed", receipt.status, references=_string_references(receipt.output), payload={"replayed": True})
         return
     emitter.emit("step.started", "running", payload={"phase": "acquisition"})
     try:
-        pack = run_task(args.task_json, workspace=workspace)
+        pack = run_task(args.task_json, workspace=workspace, network=command.permission_profile.network_access)
         pack.correlation_id = command.correlation_id
         pack.decision_id = command.decision_id
         pack.run_id = command.run_id
@@ -138,13 +142,18 @@ def _run_streamed(args, workspace: Path) -> None:
         pack.input_hash = command.input_hash
         artifact = workspace.resolve() / ".llm_claw" / "evidence_packs" / f"{pack.request_id}.json"
         artifact.write_text(pack.model_dump_json(indent=2), encoding="utf-8")
-        status = "succeeded" if pack.evidence else "insufficient"
+        from llm_claw.exporters.kg import export_for_llm_kg as check_export
+        checked = check_export(pack, workspace)
+        status = "succeeded" if checked["evidence"] and not checked["missing_data"] and all(
+            e["review_state"] == "auto_accepted" for e in checked["evidence"]
+        ) else "insufficient"
         output = {
             "request_id": pack.request_id,
             "artifact_path": str(artifact),
             "evidence_count": len(pack.evidence),
             "fetch_attempt_ids": [item.id for item in pack.source_fetch_diagnostics],
             "raw_source_paths": [item.raw_path for item in pack.raw_sources if item.raw_path],
+            "integrity": snapshot(workspace, pack.request_id, signature),
         }
         receipts.complete(receipt, status, output)
         emitter.emit("artifact.created", status, references=_string_references(output), payload={"evidence_count": len(pack.evidence)})
@@ -160,9 +169,12 @@ def _run_streamed(args, workspace: Path) -> None:
 
 def _export_streamed(args, workspace: Path) -> None:
     command, emitter, receipts = _runtime(args, workspace)
+    signature = fingerprint(json.loads(Path(args.evidence_pack_json).read_bytes()), command.permission_profile.model_dump(mode="json"))
     receipt = receipts.begin(command)
-    if receipt.status == "succeeded":
-        emitter.emit("step.completed", "succeeded", references=_string_references(receipt.output), payload={"replayed": True})
+    if receipt.status in {"succeeded", "insufficient"}:
+        if receipt.output.get("integrity") != snapshot(workspace, receipt.output["request_id"], signature, export=True, replay=True):
+            raise ValueError("receipt_changed")
+        emitter.emit("step.completed", receipt.status, references=_string_references(receipt.output), payload={"replayed": True})
         return
     emitter.emit("step.started", "running", payload={"phase": "kg_export"})
     try:
@@ -174,9 +186,13 @@ def _export_streamed(args, workspace: Path) -> None:
             "claim_count": len(payload.get("claims") or []),
             "evidence_count": len(payload.get("evidence") or []),
         }
-        receipts.complete(receipt, "succeeded", output)
-        emitter.emit("artifact.created", "succeeded", references=_string_references(output), payload={key: value for key, value in output.items() if isinstance(value, int)})
-        emitter.emit("step.completed", "succeeded", references=_string_references(output))
+        pending = sum(e["review_state"] != "auto_accepted" for e in payload["evidence"])
+        status = "succeeded" if payload["evidence"] and not pending and not payload["missing_data"] else "insufficient"
+        output.update(pending_review_count=pending, missing_data_count=len(payload["missing_data"]))
+        output["integrity"] = snapshot(workspace, output["request_id"], signature, export=True)
+        receipts.complete(receipt, status, output)
+        emitter.emit("artifact.created", status, references=_string_references(output), payload={key: value for key, value in output.items() if isinstance(value, int)})
+        emitter.emit("step.completed", status, references=_string_references(output))
     except Exception as exc:
         receipts.complete(receipt, "failed", {"error": str(exc)})
         emitter.emit("step.failed", "failed", error=RuntimeError(code="claw_export_failed", message=str(exc), retryable=True))

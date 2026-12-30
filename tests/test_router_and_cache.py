@@ -92,11 +92,11 @@ def _task() -> AcquisitionTask:
     )
 
 
-def test_provider_router_selects_search_mock_claude_and_crawler(tmp_path: Path) -> None:
+def test_provider_router_excludes_mock_even_when_listed(tmp_path: Path) -> None:
     settings = Settings(workspace=tmp_path, provider_allowlist=["mock", "search_api", "crawler", "claude"])
     providers = ProviderRouter(settings).select_providers(_task())
 
-    assert providers == ["search_api", "mock", "claude", "crawler"]
+    assert providers == ["search_api", "claude", "crawler"]
 
 
 def test_provider_router_selects_gemini_when_allowed(tmp_path: Path) -> None:

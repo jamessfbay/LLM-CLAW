@@ -1,6 +1,7 @@
 from pathlib import Path
 
-from llm_claw.api import run_task
+import pytest
+from llm_claw.api import export_for_llm_kg
 from llm_claw.models import AcquisitionTask
 from llm_claw.pipeline import DataAcquisitionEngine
 from llm_claw.config import Settings
@@ -17,7 +18,7 @@ def test_pipeline_outputs_evidence_pack_from_mock_raw_sources(tmp_path: Path) ->
         }
     )
 
-    pack = DataAcquisitionEngine(Settings(workspace=tmp_path)).run(task)
+    pack = DataAcquisitionEngine(Settings(workspace=tmp_path, simulation=True)).run(task)
 
     assert pack.request_id == task.id
     assert pack.candidate_sources
@@ -27,8 +28,10 @@ def test_pipeline_outputs_evidence_pack_from_mock_raw_sources(tmp_path: Path) ->
     assert any(trace.provider == "crawler" for trace in pack.provider_trace)
 
 
-def test_governance_final_evidence_requires_raw_source_fields(tmp_path: Path) -> None:
-    pack = run_task(Path("examples/project_research.json"), workspace=tmp_path)
+    assert pack.simulated and not any(item.decision_grade for item in pack.evidence)
+    assert not pack.verification_notes
+    with pytest.raises(ValueError, match="simulated_input"):
+        export_for_llm_kg(pack, workspace=tmp_path)
 
     assert pack.evidence
     for item in pack.evidence:
@@ -37,7 +40,8 @@ def test_governance_final_evidence_requires_raw_source_fields(tmp_path: Path) ->
         assert item.source_type
         assert item.evidence_text
         assert item.confidence >= 0
-        assert "crawler" in item.verified_by
+        assert item.verified_by == ["mock"]
+        assert "claude" not in item.verified_by
 
     llm_candidates = [candidate for candidate in pack.candidate_sources if candidate.provider == "mock"]
     assert llm_candidates

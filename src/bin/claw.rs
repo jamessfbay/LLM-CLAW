@@ -24,7 +24,23 @@ enum Cmd {
         command: Task,
     },
     Run(Job),
-    Learn,
+    /// Internal bridge for Python acquisition; takes a pack on stdin.
+    Attest,
+    /// Verify an archived pack without writing a KG artifact.
+    CheckExport,
+    Learn {
+        /// Evaluate independently reviewed, SHA-pinned labels in strict mode.
+        #[arg(long, requires = "pin", conflicts_with = "historical")]
+        outcomes: Option<PathBuf>,
+        #[arg(long, requires = "outcomes")]
+        pin: Option<String>,
+        /// Replay legacy observer packs for diagnostics only. Cannot produce an installable order.
+        #[arg(long)]
+        historical: bool,
+        /// Include hash-only review candidates for unique moved quotes.
+        #[arg(long, requires = "historical")]
+        suggest_offsets: bool,
+    },
     ExportKg(Job),
     Merge {
         #[arg(required=true,num_args=2..)]
@@ -66,7 +82,26 @@ fn run() -> Result<()> {
     let root = || runtime::root(&workspace);
     let export = matches!(cli.cmd, Cmd::ExportKg(_));
     let out = match cli.cmd {
-        Cmd::Learn => llm_claw_rs::learning::propose(&root()?)?,
+        Cmd::CheckExport => {
+            let pack: serde_json::Value =
+                serde_json::from_reader(std::io::stdin().lock()).map_err(|_| "invalid_pack")?;
+            pack::export(&pack, &root()?)?
+        }
+        Cmd::Attest => {
+            let mut pack: serde_json::Value =
+                serde_json::from_reader(std::io::stdin().lock()).map_err(|_| "invalid_pack")?;
+            llm_claw_rs::truth::apply(&mut pack, &root()?, true)?;
+            pack
+        }
+        Cmd::Learn {
+            historical,
+            suggest_offsets,
+            outcomes,
+            pin,
+        } => match (outcomes, pin) {
+            (Some(path), Some(pin)) => llm_claw_rs::feedback::evaluate(&root()?, &path, &pin)?,
+            _ => llm_claw_rs::learning::evaluate(&root()?, historical, suggest_offsets)?,
+        },
         Cmd::Rpc { host, port } => return rpc::serve(root()?, &host, port),
         Cmd::Providers { .. } => llm_claw_rs::discovery::providers(),
         Cmd::Task {

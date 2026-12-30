@@ -148,7 +148,7 @@ def test_html_response_at_indexed_pdf_path_is_only_public_context(tmp_path: Path
     )])
 
     assert len(sources) == 1
-    assert sources[0].source_type == "official_html"
+    assert sources[0].source_type == "webpage"  # Not trusted solely on a caller's is_official flag.
     assert "indexed_publisher_document" not in sources[0].metadata
 
 
@@ -203,7 +203,7 @@ def test_http_source_drops_unreadable_or_oversized_encoded_body(tmp_path: Path, 
 
 
 def test_source_fetcher_fetches_candidates_concurrently_and_preserves_order(tmp_path: Path, monkeypatch) -> None:
-    fetcher = SourceFetcher(Settings(workspace=tmp_path, provider_max_workers=4))
+    fetcher = SourceFetcher(Settings(workspace=tmp_path, provider_max_workers=4, simulation=True))
     candidates = [CandidateSource(provider="crawler", title=f"Source {index}", url=f"mock://source-{index}") for index in range(4)]
     active = 0
     peak = 0

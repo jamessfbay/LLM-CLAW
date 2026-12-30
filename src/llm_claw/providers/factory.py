@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import os
+
 from llm_claw.config import Settings
 from llm_claw.models import ProviderName
 from llm_claw.providers.llm_disabled import DisabledLLMProvider
 from llm_claw.providers.gemini import GeminiProvider
 from llm_claw.providers.mock import MockProvider
 from llm_claw.providers.openai_web_search import OpenAIWebSearchProvider
-from llm_claw.providers.search_api import SearchAPIProvider
+from llm_claw.providers.search_api import PerplexitySearchProvider, SearchAPIProvider
 from llm_claw.providers.aisa_reddit import AIsaRedditProvider
 from llm_claw.providers.aisa_twitter import AIsaTwitterProvider
 from llm_claw.providers.aisa_apollo_people import AIsaApolloPeopleProvider
@@ -20,6 +22,8 @@ from llm_claw.providers.stack_exchange import StackExchangeProvider
 
 def build_provider(name: ProviderName, settings: Settings):
     if name == "mock":
+        if not settings.simulation:
+            raise ValueError("simulation_disabled")
         return MockProvider()
     if name == "search_api":
         return SearchAPIProvider(settings)
@@ -44,9 +48,9 @@ def build_provider(name: ProviderName, settings: Settings):
     if name == "gemini":
         return GeminiProvider(settings)
     if name == "claude":
-        return DisabledLLMProvider(name, settings, "ANTHROPIC_API_KEY")
+        return DisabledLLMProvider(name, settings, "Claude is a strict-mode verifier, not a discovery source")
     if name == "perplexity":
-        return DisabledLLMProvider(name, settings, "PERPLEXITY_API_KEY")
+        return PerplexitySearchProvider(settings)
     if name == "openai_web_search":
         return OpenAIWebSearchProvider(settings)
     if name == "government_api":
@@ -82,7 +86,7 @@ def list_provider_statuses(settings: Settings) -> list[dict[str, str | bool]]:
     for provider in providers:
         enabled = provider in settings.provider_allowlist
         configured = {
-            "mock": True,
+            "mock": settings.simulation,
             "search_api": bool(settings.search_api_key),
             "aisa_reddit": bool(settings.aisa_api_key),
             "aisa_twitter": bool(settings.aisa_api_key),
@@ -96,7 +100,7 @@ def list_provider_statuses(settings: Settings) -> list[dict[str, str | bool]]:
             "hacker_news": True,
             "stack_exchange": True,
             "crawler": True,
-            "claude": bool(settings.anthropic_api_key),
+            "claude": bool(settings.anthropic_api_key and os.getenv("CLAW_VERIFIER_MODEL", "").strip()),
             "gemini": bool(settings.gemini_api_key),
             "perplexity": bool(settings.perplexity_api_key),
             "openai_web_search": bool(settings.openai_api_key),

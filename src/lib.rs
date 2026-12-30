@@ -2,11 +2,13 @@ pub mod acquire;
 mod browser;
 pub mod discovery;
 pub mod document;
+pub mod feedback;
 pub mod learning;
 pub mod pack;
 pub mod rpc;
 pub mod runtime;
 pub mod transport;
+pub mod truth;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{

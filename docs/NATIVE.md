@@ -17,9 +17,9 @@ export CLAW_RUNTIME=shadow
 
 Use the same variables in the trusted CLAW workspace environment for the NOX CLI
 adapter or restart the existing authenticated RPC service with them. Do not allow a
-request to choose the executable, workspace, mode or CDP endpoint. The example uses
-mock sources; use the live checks below to test transport. Existing idempotency receipts
-are still replayed: use new request IDs for comparisons.
+request to choose the executable, workspace, mode or CDP endpoint. The example needs
+configured search access; without it no results are fabricated. Use new request IDs
+after verification policy changes. Old receipts without integrity bindings are refused.
 
 | CLAW_RUNTIME | File parsing | Quote binding |
 | --- | --- | --- |

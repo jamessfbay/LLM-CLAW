@@ -28,6 +28,13 @@ struct Task {
 }
 pub fn validate(input: &Value) -> Result<()> {
     let task: Task = serde_json::from_value(input.clone()).map_err(|_| "invalid_task")?;
+    if task
+        .seed_sources
+        .iter()
+        .any(|s| s.provider == "mock" || s.url.trim().to_lowercase().starts_with("mock:"))
+    {
+        return Err("mock_seed_forbidden");
+    }
     if !task.entity.is_object()
         || task.data_needed.is_empty()
         || task.data_needed.len() > 200
@@ -189,8 +196,12 @@ fn source(seed: &Seed, store: &Path, net: bool, diag: &mut Value) -> Result<Valu
     if let Some(reason) = gap(&text) {
         return Err(reason);
     }
-    let kind = match (format, url.scheme(), seed.is_official) {
-        ("json", _, _) => "government_api",
+    let official = url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|h| list("CLAW_OFFICIAL_HOSTS").iter().any(|v| v == h));
+    let kind = match (format, url.scheme(), official) {
+        ("json", _, true) => "government_api",
         ("pdf", "file", _) => "local_pdf",
         ("pdf", _, true) => "official_pdf",
         ("pdf", _, false) => "pdf",
@@ -273,6 +284,10 @@ pub fn run(input: Value, store: &Path, net: bool, context: Option<&Value>) -> Re
             diagnostics.push(diag);
         }
     }
+    let can_verify = net
+        && task.provider_policy["allowed_providers"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|v| v == "claude"));
     let mut output = pack::compile(task.entity, &task.data_needed, sources);
     output["candidate_sources"] = json!(candidates);
     output["provider_trace"] = json!(traces);
@@ -292,5 +307,6 @@ pub fn run(input: Value, store: &Path, net: bool, context: Option<&Value>) -> Re
             output[k] = ctx[k].clone();
         }
     }
+    crate::truth::apply(&mut output, store, can_verify)?;
     Ok(output)
 }

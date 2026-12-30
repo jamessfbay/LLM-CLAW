@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -77,7 +79,7 @@ class SourceLane(BaseModel):
 
 class ProviderPolicy(BaseModel):
     allowed_providers: list[ProviderName] = Field(
-        default_factory=lambda: ["mock", "search_api", "crawler", "claude"]
+        default_factory=lambda: ["search_api", "crawler"]
     )
     final_source_must_be_raw_document: bool = True
     source_plan: list[SourceLane] = Field(default_factory=list)
@@ -85,6 +87,13 @@ class ProviderPolicy(BaseModel):
 
 class AcquisitionTask(BaseModel):
     id: str = Field(default_factory=lambda: new_id("task"))
+    @field_validator("id")
+    @classmethod
+    def safe_id(cls, value: str) -> str:
+        if not (1 <= len(value) <= 128 and value.isascii() and all(c.isalnum() or c in "_-" for c in value)):
+            raise ValueError("invalid task ID")
+        return value
+
     domain: str = "generic"
     task_type: str = "evidence_acquisition"
     entity: EntityInput
@@ -129,6 +138,7 @@ class CandidateSource(BaseModel):
 
 
 class ProviderTrace(BaseModel):
+    receipt: dict[str, Any] | None = None
     provider: ProviderName
     status: Literal["ok", "disabled", "error"] = "ok"
     query: str | None = None
@@ -139,6 +149,15 @@ class ProviderTrace(BaseModel):
     prompt_version: str | None = None
     usage: dict[str, int] | None = None
     created_at: datetime = Field(default_factory=utc_now)
+
+    @staticmethod
+    def model_receipt(payload: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        return {
+            "model_invocation_id": payload.get("responseId") or payload.get("id"),
+            "model": payload.get("modelVersion") or payload.get("model"),
+            "canonical_response_sha256": hashlib.sha256(body).hexdigest(),
+        }
 
 
 class RawSource(BaseModel):
@@ -186,7 +205,7 @@ class ExtractedClaim(BaseModel):
 
 
 class VerificationNote(BaseModel):
-    provider: ProviderName = "claude"
+    provider: ProviderName | Literal["local_quote"] = "local_quote"
     claim_id: str
     support_level: Literal["full", "partial", "unsupported", "unclear"]
     rationale: str
@@ -214,11 +233,15 @@ class EvidenceItem(BaseModel):
     quote_match: Literal["exact", "unbound"] = "unbound"
     observed_at: datetime | None = None
     extractor_version: str = "llm-claw-evidence-extractor/1"
+    verification: dict[str, Any] | None = None
 
     @property
     def decision_grade(self) -> bool:
         return bool(
-            self.source_id
+            self.source_url.lower().startswith(("https://", "http://", "file://"))
+            and "mock" not in self.verified_by
+            and (self.verification is None or self.verification.get("independently_verified") is True)
+            and self.source_id
             and self.raw_content_hash
             and self.quote_match == "exact"
             and self.quote_start is not None
@@ -247,6 +270,17 @@ class EvidencePack(BaseModel):
     raw_sources: list[RawSource] = Field(default_factory=list)
     source_fetch_diagnostics: list[SourceFetchDiagnostic] = Field(default_factory=list)
     verification_notes: list[VerificationNote] = Field(default_factory=list)
+
+    @property
+    def simulated(self) -> bool:
+        return (
+            self.structured_data.get("execution_mode") in {"simulation", "mock", "test"}
+            or self.structured_data.get("data_origin") in {"mock", "synthetic"}
+            or any(s.metadata.get("mock") or s.source_url.lower().startswith("mock:") for s in self.raw_sources)
+            or any(e.source_url.lower().startswith("mock:") or "mock" in e.verified_by for e in self.evidence)
+            or any(c.provider == "mock" or c.url.lower().startswith("mock:") for c in self.candidate_sources)
+            or any(d.fetch_mode == "mock" for d in self.source_fetch_diagnostics)
+        )
 
 
 class TaskStatus(BaseModel):

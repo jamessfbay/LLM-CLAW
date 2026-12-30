@@ -25,7 +25,6 @@ from llm_claw.pipeline.source_filter import SourceRelevanceFilter
 from llm_claw.pipeline.source_fetcher import (SourceFetcher, documentation_priority, is_comparison_list,
                                              linked_document_candidates, linked_publisher_artifacts)
 from llm_claw.planning import DataNeedPlanner, QueryPlanner
-from llm_claw.providers.claude import ClaudeVerificationAgent
 from llm_claw.providers.factory import build_provider
 from llm_claw.providers.gemini import GeminiProvider
 from llm_claw.providers.aisa_enrichment import AIsaReranker, AIsaSimilarweb
@@ -50,7 +49,6 @@ class DataAcquisitionEngine:
         self.evidence_extractor = EvidenceExtractor()
         self.normalizer = DataNormalizer()
         self.scorer = ConfidenceScorer()
-        self.verifier = ClaudeVerificationAgent()
         self.youtube_analyzer = GeminiProvider(settings)
         self.aisa_reranker = AIsaReranker(settings)
         self.aisa_similarweb = AIsaSimilarweb(settings)
@@ -61,6 +59,8 @@ class DataAcquisitionEngine:
         )
 
     def run(self, task: AcquisitionTask) -> EvidencePack:
+        if any(s.provider == "mock" or s.url.lower().startswith("mock:") or s.metadata.get("mock") for s in task.seed_sources):
+            raise ValueError("mock_seed_forbidden")
         data_needs = self.data_need_planner.plan(task)
         queries = self.query_planner.plan(task, data_needs)
         requested_providers = self.router.select_providers(task)
@@ -250,12 +250,15 @@ class DataAcquisitionEngine:
                     duration_ms=_duration_ms(fetch_start),
                 )
             )
-        youtube_sources, youtube_candidate_traces = self._fetch_youtube_candidates_with_gemini(task, youtube_candidates)
-        raw_sources.extend(youtube_sources)
-        traces.extend(youtube_candidate_traces)
-
-        raw_sources, youtube_traces = self._analyze_youtube_sources(task, raw_sources)
-        traces.extend(youtube_traces)
+        if (self.settings.network_access and "gemini" in self.settings.provider_allowlist
+                and "gemini" in task.provider_policy.allowed_providers):
+            youtube_sources, youtube_candidate_traces = self._fetch_youtube_candidates_with_gemini(task, youtube_candidates)
+            raw_sources.extend(youtube_sources)
+            traces.extend(youtube_candidate_traces)
+            raw_sources, youtube_traces = self._analyze_youtube_sources(task, raw_sources)
+            traces.extend(youtube_traces)
+        elif youtube_candidates:
+            traces.append(ProviderTrace(provider="gemini", status="disabled", message="Video analysis not permitted."))
 
         artifact_queries = {item.id: publisher_artifact_kind(item.data_need) for item in queries
                             if item.data_need in document_queries and publisher_artifact_kind(item.data_need)}
@@ -269,14 +272,7 @@ class DataAcquisitionEngine:
             raw_sources.sort(key=lambda source: source.candidate_id not in artifact_ids)
         extracted_sources = self.content_extractor.extract_text(task, raw_sources)
         claims = self.evidence_extractor.extract_claims(task, extracted_sources)
-        verify_start = time.perf_counter()
-        verification_notes, verification_trace = self.verifier.verify(claims, extracted_sources)
-        verification_trace.duration_ms = _duration_ms(verify_start)
-        if "claude" in selected:
-            traces.append(verification_trace)
-
         source_by_id = {source.id: source for source in extracted_sources}
-        verified_claim_ids = {note.claim_id for note in verification_notes if note.support_level == "full"}
         offsets = {}
         if native.mode() != "python":
             by_source = defaultdict(list)
@@ -291,7 +287,6 @@ class DataAcquisitionEngine:
             source = source_by_id.get(claim.source_id)
             if not source:
                 continue
-            verified = claim.id in verified_claim_ids
             quote_start = offsets[id(claim)] if offsets else source.text.find(claim.evidence_text)
             quote_end = quote_start + len(claim.evidence_text) if quote_start >= 0 else None
             evidence.append(
@@ -303,8 +298,8 @@ class DataAcquisitionEngine:
                     source_type=source.source_type,
                     evidence_text=claim.evidence_text,
                     retrieved_at=source.retrieved_at,
-                    confidence=self.scorer.score(claim.confidence, source.source_type, verified),
-                    verified_by=_source_providers(source, verified),
+                    confidence=self.scorer.score(claim.confidence, source.source_type, False),
+                    verified_by=_source_providers(source),
                     source_id=source.id,
                     claim_id=claim.id,
                     raw_content_hash=source.content_hash,
@@ -316,6 +311,8 @@ class DataAcquisitionEngine:
             )
 
         structured = self.normalizer.normalize(task, claims)
+        structured.update(execution_mode="simulation" if self.settings.simulation else "observation",
+                          verification_method="exact_quote", confidence_calibrated=False, production_eligible=False)
         if reopen:
             preferred = [item for item in raw_sources if item.candidate_id in reopen_ids]
             structured["reopened_document_selection"] = {
@@ -391,7 +388,7 @@ class DataAcquisitionEngine:
             candidate_sources=candidates,
             raw_sources=raw_sources,
             source_fetch_diagnostics=fetch_diagnostics,
-            verification_notes=verification_notes,
+            verification_notes=[],
         )
 
     def _fetch_youtube_candidates_with_gemini(
@@ -1153,7 +1150,9 @@ def _has_useful_youtube_analysis(text: str) -> bool:
     return True
 
 
-def _source_providers(source: RawSource, verified: bool) -> list[ProviderName]:
+def _source_providers(source: RawSource) -> list[ProviderName]:
+    if source.metadata.get("mock"):
+        return ["mock"]
     providers: list[ProviderName] = []
     source_provider = source.metadata.get("source_provider")
     if source_provider in {"aisa_twitter", "aisa_apollo_people"}:
@@ -1164,8 +1163,6 @@ def _source_providers(source: RawSource, verified: bool) -> list[ProviderName]:
         providers.append("gemini")
     if not providers:
         providers.append("crawler")
-    if verified:
-        providers.append("claude")
     return list(dict.fromkeys(providers))
 
 

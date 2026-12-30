@@ -19,7 +19,7 @@
     "require_raw_source_fetch": true
   },
   "provider_policy": {
-    "allowed_providers": ["mock", "search_api", "crawler", "claude"],
+    "allowed_providers": ["search_api", "crawler", "claude"],
     "final_source_must_be_raw_document": true
   }
 }

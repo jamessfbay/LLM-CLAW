@@ -1,6 +1,10 @@
-use crate::{Result, document, hash, id, now, valid_id};
+use crate::{Result, document, id, now, valid_id};
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 fn terms(s: &str) -> Vec<String> {
     s.to_lowercase()
@@ -68,54 +72,70 @@ pub fn compile(entity: Value, needs: &[String], sources: Vec<Value>) -> Value {
 }
 
 fn check(p: &Value) -> Result<()> {
+    if crate::truth::simulated(p) {
+        return Err("simulated_input");
+    }
     if p["contract_version"] != "observer-output/2.0"
         || p["capability_role"] != "observer"
         || !p["request_id"].as_str().is_some_and(valid_id)
         || !p["entity"].is_object()
         || !p["raw_sources"].is_array()
         || !p["evidence"].is_array()
+        || !p["missing_data"].is_array()
     {
         return Err("invalid_pack");
     }
     Ok(())
 }
 
-fn matches_raw(s: &Value, root: &Path) -> bool {
-    let Some(digest) = s["content_hash"].as_str() else {
-        return false;
-    };
+fn read_raw(s: &Value, root: &Path, historical: bool) -> Result<Value> {
+    let digest = s["content_hash"].as_str().ok_or("missing_hash")?;
     if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return false;
+        return Err("invalid_hash");
     }
-    let Some(file) = s["raw_path"].as_str() else {
-        return false;
-    };
-    let path = Path::new(file);
-    let Some(ext) = path.extension().and_then(|v| v.to_str()) else {
-        return false;
-    };
+    let path = Path::new(s["raw_path"].as_str().ok_or("missing_path")?);
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .ok_or("invalid_path")?;
     let fmt = match ext {
         "pdf" => "pdf",
         "html" | "htm" => "html",
         "geojson" | "json" => "json",
-        _ => return false,
+        _ => return Err("unsupported_format"),
     };
-    if path != root.join("raw_sources").join(format!("{digest}.{ext}")) || path.is_symlink() {
-        return false;
+    let local = root.join("raw_sources").join(format!("{digest}.{ext}"));
+    if (!historical && path != local) || path.file_name() != local.file_name() || local.is_symlink()
+    {
+        return Err("invalid_source_path");
     }
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    if hash(&bytes) != digest {
-        return false;
+    if !local.is_file() {
+        return Err("missing_raw_source");
     }
+    let bytes = fs::read(local).map_err(|_| "raw_read_failed")?;
+    // parse_bytes verifies the digest before it consults the parsed-text cache.
     std::panic::catch_unwind(|| document::parse_bytes(fmt, bytes, digest))
-        .ok()
-        .and_then(Result::ok)
-        .is_some_and(|doc| doc["text"] == s["text"])
+        .map_err(|_| "parser_panicked")?
 }
 
-fn bound(s: &Value, e: &Value) -> bool {
+fn matches_raw(s: &Value, root: &Path) -> bool {
+    read_raw(s, root, false).is_ok_and(|doc| doc["text"] == s["text"])
+}
+
+pub(crate) fn verify_replay(pack: &Value, root: &Path) -> Result<()> {
+    check(pack)?;
+    if !pack["raw_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| matches_raw(s, root))
+    {
+        return Err("artifact_changed");
+    }
+    Ok(())
+}
+
+pub(crate) fn bound(s: &Value, e: &Value) -> bool {
     let (Some(a), Some(b), Some(q), Some(text)) = (
         e["quote_start"].as_u64(),
         e["quote_end"].as_u64(),
@@ -138,11 +158,96 @@ fn bound(s: &Value, e: &Value) -> bool {
             .eq(q.chars())
 }
 
+#[derive(Default, serde::Serialize)]
+pub(crate) struct QuoteAudit {
+    same_offset: usize,
+    moved_unique: usize,
+    moved_ambiguous: usize,
+    absent: usize,
+    invalid_original: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) review_candidates: Option<Vec<Value>>,
+}
+
+// Historical Python packs may have relative paths. Never follow a recorded
+// directory outside this workspace or grant a historical row export authority.
+pub(crate) fn historical_hits<'a>(
+    pack: &'a Value,
+    root: &Path,
+    audit: &mut QuoteAudit,
+) -> Result<HashSet<&'a str>> {
+    check(pack)?;
+    let mut sources = HashMap::new();
+    for s in pack["raw_sources"].as_array().unwrap() {
+        let sid = s["id"].as_str().ok_or("source_id_missing")?;
+        let mut replay = read_raw(s, root, true)?;
+        let mut local = s.clone();
+        local["text"] = replay["text"].take();
+        if sources.insert(sid, (s, local)).is_some() {
+            return Err("ambiguous_source");
+        }
+    }
+    let mut hits = HashSet::new();
+    let mut problem = None;
+    for e in pack["evidence"].as_array().unwrap() {
+        // This diagnostic measures exact quote availability, not how many
+        // unbound summaries were produced by a legacy extractor.
+        if e["quote_match"] != "exact" {
+            continue;
+        }
+        let sid = e["source_id"].as_str().ok_or("source_id_missing")?;
+        let (old, current) = sources.get(sid).ok_or("missing_source")?;
+        if !bound(old, e) {
+            audit.invalid_original += 1;
+            problem = Some("unverified_quote");
+            continue;
+        }
+        if !bound(current, e) {
+            let text = current["text"].as_str().ok_or("missing_text")?;
+            let quote = e["evidence_text"].as_str().ok_or("missing_quote")?;
+            match (text.find(quote), text.rfind(quote)) {
+                (None, _) => audit.absent += 1,
+                (Some(byte), Some(last)) if byte == last => {
+                    audit.moved_unique += 1;
+                    if let Some(rows) = audit.review_candidates.as_mut() {
+                        let start = text[..byte].chars().count();
+                        rows.push(json!({
+                            "status":"pending_review",
+                            "request_id_sha256":crate::hash(pack["request_id"].as_str().unwrap().as_bytes()),
+                            "evidence_id_sha256":crate::hash(e["id"].as_str().ok_or("evidence_id_missing")?.as_bytes()),
+                            "raw_sha256":old["content_hash"],
+                            "quote_sha256":crate::hash(quote.as_bytes()),
+                            "original":[e["quote_start"],e["quote_end"]],
+                            "proposed":[start,start+quote.chars().count()]
+                        }));
+                    }
+                }
+                _ => audit.moved_ambiguous += 1,
+            }
+            problem.get_or_insert("quote_not_reproduced");
+            continue;
+        }
+        audit.same_offset += 1;
+        hits.insert(sid);
+    }
+    if let Some(reason) = problem {
+        return Err(reason);
+    }
+    if hits.is_empty() {
+        return Err("no_exact_labels");
+    }
+    Ok(hits)
+}
+
 pub fn export(p: &Value, root: &Path) -> Result<Value> {
     check(p)?;
     // A caller can change both URLs without changing the raw bytes. Only
     // sources recorded by this workspace can be accepted automatically.
-    let mut originals = std::collections::HashMap::new();
+    let mut originals = HashMap::new();
+    let mut excerpts = HashMap::new();
+    let mut gaps = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut strict = crate::truth::strict()? || p["structured_data"]["execution_mode"] == "strict";
     let mut requests = vec![&p["request_id"]];
     if let Some(ids) = p["merged_requests"].as_array() {
         requests.extend(ids);
@@ -152,12 +257,36 @@ pub fn export(p: &Value, root: &Path) -> Result<Value> {
             .as_str()
             .filter(|v| valid_id(v))
             .ok_or("invalid_request_id")?;
+        if !visited.insert(rid) {
+            continue;
+        }
         let path = root.join("evidence_packs").join(format!("{rid}.json"));
         if path.is_symlink() || !path.is_file() {
             continue;
         }
         let mut local = crate::json_file(&path)?;
         if local["request_id"] == *request && local["entity"] == p["entity"] {
+            check(&local)?;
+            if local["structured_data"]["execution_mode"] == "strict" {
+                strict = true;
+            }
+            for row in local["evidence"].as_array_mut().into_iter().flatten() {
+                let id = row["id"].as_str().ok_or("evidence_id_missing")?.to_owned();
+                if let Some(previous) = excerpts.get(&id) {
+                    if previous != row {
+                        return Err("ambiguous_evidence");
+                    }
+                } else {
+                    excerpts.insert(id, row.take());
+                }
+            }
+            gaps.extend(
+                local["missing_data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
             for source in local["raw_sources"].as_array_mut().into_iter().flatten() {
                 if let Some(id) = source["id"].as_str() {
                     originals
@@ -167,7 +296,13 @@ pub fn export(p: &Value, root: &Path) -> Result<Value> {
             }
         }
     }
-    let mut sources = std::collections::HashMap::new();
+    for gap in p["missing_data"].as_array().unwrap() {
+        gaps.remove(gap);
+    }
+    if !gaps.is_empty() {
+        return Err("incomplete_requirements");
+    }
+    let mut sources = HashMap::new();
     let mut docs = vec![];
     for s in p["raw_sources"].as_array().unwrap() {
         let sid = s["id"].as_str().ok_or("source_id_missing")?;
@@ -190,12 +325,55 @@ pub fn export(p: &Value, root: &Path) -> Result<Value> {
     }
     let mut claims = vec![];
     let mut records = vec![];
+    let mut evidence_ids = HashSet::new();
+    let mut claim_ids = HashSet::new();
+    let policy = crate::truth::policy()?;
+    let production = strict
+        && p["structured_data"]["production_eligible"] == true
+        && p["structured_data"]["policy_sha256"] == policy
+        && p["missing_data"] == json!([])
+        && docs.len() == sources.len()
+        && !excerpts.is_empty()
+        && p["evidence"].as_array().unwrap().iter().all(|e| {
+            let v = &e["verification"];
+            v["independently_verified"] == true
+                && v["verdict"] == "supported"
+                && v["policy_sha256"] == policy
+                && v["model_invocation_id"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                && ["request_sha256", "response_sha256"].iter().all(|k| {
+                    v[*k]
+                        .as_str()
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+                && excerpts.get(e["id"].as_str().unwrap_or("")) == Some(e)
+                && sources.contains_key(e["source_id"].as_str().unwrap_or(""))
+                && sources.contains_key(v["corroborating_source_id"].as_str().unwrap_or(""))
+        });
     for e in p["evidence"].as_array().unwrap() {
-        let good = e["source_id"]
+        let eid = e["id"]
             .as_str()
-            .and_then(|sid| sources.get(sid))
-            .is_some_and(|(s, valid)| *valid && bound(s, e))
-            && e["claim"] == e["evidence_text"];
+            .filter(|s| !s.is_empty())
+            .ok_or("evidence_id_missing")?;
+        let cid = e["claim_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("claim_id_missing")?;
+        if !evidence_ids.insert(eid) {
+            return Err("ambiguous_evidence");
+        }
+        if !claim_ids.insert(cid) {
+            return Err("ambiguous_claim");
+        }
+        // Validate the complete original record, including confidence, page and time.
+        let good = excerpts.remove(eid).as_ref() == Some(e)
+            && (!strict || production)
+            && e["source_id"]
+                .as_str()
+                .and_then(|sid| sources.get(sid))
+                .is_some_and(|(s, valid)| *valid && bound(s, e))
+            && (production || e["claim"] == e["evidence_text"]);
         let state = if good {
             "auto_accepted"
         } else {
@@ -214,9 +392,26 @@ pub fn export(p: &Value, root: &Path) -> Result<Value> {
             "confidence":e["confidence"],"status":if good{"active"}else{"uncertain"},"review_state":state,
             "observed_at":e["observed_at"],"governance_notes":note}));
     }
+    if !excerpts.is_empty() {
+        return Err("incomplete_evidence");
+    }
+    let mut missing = p["missing_data"].clone();
+    if strict
+        && (!production
+            || records.is_empty()
+            || records.iter().any(|e| e["review_state"] != "auto_accepted"))
+    {
+        docs.clear();
+        claims.clear();
+        records.clear();
+        missing
+            .as_array_mut()
+            .unwrap()
+            .push(json!("Strict verification blocked KG export."));
+    }
     Ok(
         json!({"format":"llm-kg-import","contract_version":"evidence-import/2.0","request_id":p["request_id"],
-        "documents":docs,"evidence":records,"claims":claims,"missing_data":p["missing_data"],
+        "documents":docs,"evidence":records,"claims":claims,"missing_data":missing,
         "recommended_next_actions":p["recommended_next_actions"]}),
     )
 }

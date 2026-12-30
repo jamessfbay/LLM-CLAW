@@ -80,7 +80,7 @@ def test_gemini_youtube_analysis_updates_source_text_and_metadata(tmp_path: Path
     assert "https://www.youtube.com/watch?v=Cczy-CGO8IE" in analyzed.text
 
 
-def test_engine_routes_youtube_candidates_to_gemini_regardless_of_provider_policy(tmp_path: Path) -> None:
+def test_engine_requires_explicit_gemini_permission_for_youtube(tmp_path: Path) -> None:
     task = AcquisitionTask.model_validate(
         {
             "entity": {
@@ -101,20 +101,27 @@ def test_engine_routes_youtube_candidates_to_gemini_regardless_of_provider_polic
                 {
                     "provider": "crawler",
                     "title": "156 California planning page",
-                    "url": "mock://planning-page",
+                    "url": "https://example.org/planning-page",
                     "is_official": True,
                 },
             ],
         }
     )
-    engine = DataAcquisitionEngine(Settings(workspace=tmp_path, provider_allowlist=["crawler"]))
+    engine = DataAcquisitionEngine(Settings(workspace=tmp_path, provider_allowlist=["crawler", "gemini"]))
+    denied = _RecordingFetcher()
+    engine.fetcher = denied
+    engine.youtube_analyzer = _FakeYoutubeAnalyzer()
+    blocked = engine.run(task)
+    assert not any(source.source_type == "youtube" for source in blocked.raw_sources)
+    assert any(t.provider == "gemini" and t.status == "disabled" for t in blocked.provider_trace)
+    task.provider_policy.allowed_providers.append("gemini")
     fetcher = _RecordingFetcher()
     engine.fetcher = fetcher  # type: ignore[assignment]
     engine.youtube_analyzer = _FakeYoutubeAnalyzer()  # type: ignore[assignment]
 
     pack = engine.run(task)
 
-    assert [candidate.url for candidate in fetcher.candidates] == ["mock://planning-page"]
+    assert [candidate.url for candidate in fetcher.candidates] == ["https://example.org/planning-page"]
     assert any(source.source_type == "youtube" for source in pack.raw_sources)
     assert any(trace.provider == "gemini" and trace.status == "ok" for trace in pack.provider_trace)
     youtube_evidence = [item for item in pack.evidence if item.source_type == "youtube"]
@@ -248,7 +255,7 @@ def test_engine_routes_youtube_to_gemini_when_raw_fetch_is_disabled(tmp_path: Pa
             },
             "data_needed": ["planning status"],
             "source_policy": {"require_raw_source_fetch": False},
-            "provider_policy": {"allowed_providers": ["crawler"]},
+            "provider_policy": {"allowed_providers": ["crawler", "gemini"]},
             "seed_sources": [
                 {
                     "provider": "crawler",
@@ -261,7 +268,7 @@ def test_engine_routes_youtube_to_gemini_when_raw_fetch_is_disabled(tmp_path: Pa
         }
     )
     engine = DataAcquisitionEngine(
-        Settings(workspace=tmp_path, provider_allowlist=["crawler"], require_raw_source_fetch=False)
+        Settings(workspace=tmp_path, provider_allowlist=["crawler", "gemini"], require_raw_source_fetch=False)
     )
     fetcher = _RecordingFetcher()
     engine.fetcher = fetcher  # type: ignore[assignment]

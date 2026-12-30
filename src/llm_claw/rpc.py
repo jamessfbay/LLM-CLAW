@@ -16,6 +16,8 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from llm_claw.api import run_task
+from llm_claw.config import Settings
+from llm_claw.receipt_integrity import fingerprint, snapshot
 
 
 PROTOCOL_VERSION = "3.5"
@@ -85,7 +87,7 @@ class ReceiptStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     @contextmanager
-    def claim(self, command: CommandV35):
+    def claim(self, command: CommandV35, signature: str):
         digest = hashlib.sha256(command.idempotency_key.encode("utf-8")).hexdigest()
         receipt_path = self.root / f"{digest}.json"
         lock = receipt_path.with_suffix(".lock").open("a+")
@@ -98,11 +100,19 @@ class ReceiptStore:
                 receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                 if receipt.get("input_hash") != command.input_hash:
                     raise RpcError(409, "idempotency_conflict", "idempotency key is bound to another input hash")
-                yield EngineRpcResponse.model_validate(receipt["response"]), None
+                response = EngineRpcResponse.model_validate(receipt["response"])
+                try:
+                    current = snapshot(self.root.parent.parent, response.reply.output["request_id"], signature, replay=True)
+                    if receipt.get("integrity") != current:
+                        raise ValueError("receipt_changed")
+                except (ValueError, OSError, KeyError) as exc:
+                    raise RpcError(409, "idempotency_conflict", "Input, policy or artifact changed") from exc
+                yield response, None
                 return
 
             def commit(response: EngineRpcResponse) -> None:
                 record = {"input_hash": command.input_hash, "response": response.model_dump(mode="json")}
+                record["integrity"] = snapshot(self.root.parent.parent, response.reply.output["request_id"], signature)
                 with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.root, delete=False) as handle:
                     json.dump(record, handle, sort_keys=True, separators=(",", ":"))
                     temporary = Path(handle.name)
@@ -116,11 +126,13 @@ class ReceiptStore:
 
 def invoke(request: EngineRpcRequest, workspace: Path) -> EngineRpcResponse:
     _validate_request(request)
+    Settings.from_env(workspace)
     receipts = ReceiptStore(workspace)
-    with receipts.claim(request.command) as (cached, commit):
+    payload = request.payload if request.payload is not None else request.command.input
+    with receipts.claim(request.command, fingerprint(payload)) as (cached, commit):
         if cached is not None:
             return _response(request.command, cached.reply.output).model_copy(update={"replayed": True})
-        pack = run_task(request.payload if request.payload is not None else request.command.input, workspace=workspace)
+        pack = run_task(payload, workspace=workspace)
         output = pack.model_dump(mode="json")
         output["artifact_path"] = str(workspace / ".llm_claw" / "evidence_packs" / f"{pack.request_id}.json")
         response = _response(request.command, output)

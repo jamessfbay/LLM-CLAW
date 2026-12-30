@@ -109,12 +109,16 @@ class SourceFetcher:
             return None, _diagnostic(candidate, status="failed", fetch_mode=mode, drop_reason=str(exc))
 
     def _acquire(self, candidate: CandidateSource, allowed_providers: set[ProviderName]) -> tuple[RawSource | None, SourceFetchDiagnostic]:
+        if candidate.url.startswith("mock://") != self.settings.simulation or (candidate.provider == "mock" and not self.settings.simulation):
+            return None, _diagnostic(candidate, status="dropped", drop_reason="simulation_boundary")
         if candidate.url.startswith("mock://"):
             source = self._mock_source(candidate)
             return source, _diagnostic(candidate, status="fetched", fetch_mode="mock", raw_path=source.raw_path, text_length=len(source.text), bytes=len(source.text.encode("utf-8")))
         if candidate.url.startswith("file://"):
             return self._file_source(candidate)
         if candidate.url.startswith("http://") or candidate.url.startswith("https://"):
+            if not self.settings.network_access:
+                return None, _diagnostic(candidate, status="dropped", drop_reason="network_disabled")
             return self._http_source(candidate, allowed_providers)
         return None, _diagnostic(candidate, status="failed", drop_reason="unsupported_url_scheme")
 
@@ -134,7 +138,7 @@ class SourceFetcher:
             source_url=candidate.url,
             source_title=candidate.title,
             publisher=candidate.publisher,
-            source_type="official_html" if candidate.is_official else "webpage",
+            source_type="webpage",
             content_hash=digest,
             raw_path=str(path),
             text=body,
@@ -305,17 +309,21 @@ class SourceFetcher:
         metadata = dict(candidate.metadata)
         if not is_pdf:
             metadata.pop("indexed_publisher_document", None)
+        resolved = urlparse(final_url or candidate.url)
+        official = resolved.scheme == "https" and resolved.hostname in {
+            v.strip().lower() for v in os.getenv("CLAW_OFFICIAL_HOSTS", "").split(",")
+        }
         source_type = (
             "youtube"
             if _is_youtube_url(candidate.url)
             else "government_api"
-            if suffix == ".json" or candidate.source_type == "government_api"
+            if official and (suffix == ".json" or candidate.source_type == "government_api")
             else "official_pdf"
-            if is_pdf and candidate.is_official
+            if is_pdf and official
             else "pdf"
             if is_pdf
             else "official_html"
-            if candidate.is_official
+            if official
             else "webpage"
         )
         source = RawSource(

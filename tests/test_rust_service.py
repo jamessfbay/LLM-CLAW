@@ -69,6 +69,11 @@ def test_rpc_kg(tmp_path):
             assert result["ingest_status"] == "ingested"
             assert kg["claims"][0]["id"] in subprocess.check_output(
                 [*args, "query", "planning status"], timeout=30, text=True)
+        Path(reply.reply.output["raw_sources"][0]["raw_path"]).write_bytes(b"modified")
+        with pytest.raises(HTTPError) as changed:
+            urlopen(req, timeout=5)
+        assert changed.value.code == 409
+        assert json.load(changed.value)["error"]["code"] == "artifact_changed"
     finally:
         proc.terminate()
         proc.wait(timeout=5)

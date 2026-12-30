@@ -9,6 +9,8 @@ use std::{
 };
 
 pub const SEARCH: &[&str] = &[
+    "search_api",
+    "perplexity",
     "github",
     "stack_exchange",
     "hacker_news",
@@ -22,6 +24,9 @@ pub const SEARCH: &[&str] = &[
 ];
 fn key(provider: &str) -> Option<&'static str> {
     match provider {
+        "claude" => Some("ANTHROPIC_API_KEY"),
+        "search_api" => Some("SEARCH_API_KEY"),
+        "perplexity" => Some("PERPLEXITY_API_KEY"),
         "openai_web_search" => Some("OPENAI_API_KEY"),
         "gemini" => Some("GEMINI_API_KEY"),
         p if p.starts_with("aisa_") => Some("AISA_API_KEY"),
@@ -31,14 +36,16 @@ fn key(provider: &str) -> Option<&'static str> {
 pub fn providers() -> Value {
     let allowed = list("LLM_CLAW_PROVIDER_ALLOWLIST");
     Value::Array(
-        ["crawler", "government_api"]
+        ["crawler", "government_api", "claude"]
             .iter()
             .chain(SEARCH)
             .map(|p| {
-                let enabled =
-                    allowed.iter().any(|a| a == p) || (allowed.is_empty() && !SEARCH.contains(p));
-                let configured =
-                    key(p).is_none_or(|name| env::var(name).is_ok_and(|s| !s.is_empty()));
+                let enabled = allowed.iter().any(|a| a == p)
+                    || (allowed.is_empty() && matches!(*p, "crawler" | "government_api"));
+                let configured = key(p)
+                    .is_none_or(|name| env::var(name).is_ok_and(|s| !s.trim().is_empty()))
+                    && (*p != "claude"
+                        || env::var("CLAW_VERIFIER_MODEL").is_ok_and(|s| !s.trim().is_empty()));
                 json!({"provider":p,"enabled":enabled,"configured":configured,"runtime":"rust"})
             })
             .collect(),
@@ -89,7 +96,7 @@ fn links(obj: &Value, out: &mut Vec<Value>, p: &str) {
     }
 }
 
-fn search(p: &str, q: &str) -> Result<Vec<Value>> {
+fn search(p: &str, q: &str, receipt: &mut Value) -> Result<Vec<Value>> {
     let c = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
@@ -105,6 +112,14 @@ fn search(p: &str, q: &str) -> Result<Vec<Value>> {
             .body(data.to_string())
     };
     let req = match p {
+        "search_api" => c
+            .get("https://www.searchapi.io/api/v1/search")
+            .bearer_auth(&secret)
+            .query(&[("engine", "google"), ("q", q)]),
+        "perplexity" => post(
+            "https://api.perplexity.ai/search",
+            json!({"query":q,"max_results":10}),
+        ),
         "github" => c
             .get("https://api.github.com/search/issues")
             .query(&[("q", format!("{q} is:issue")), ("per_page", "10".into())]),
@@ -162,7 +177,14 @@ fn search(p: &str, q: &str) -> Result<Vec<Value>> {
         }
         _ => return Err("unsupported_provider"),
     };
-    let res = req.send().map_err(|_| "provider_failed")?;
+    let req = req.build().map_err(|_| "invalid_request")?;
+    let input = req
+        .body()
+        .and_then(|b| b.as_bytes())
+        .unwrap_or_else(|| req.url().as_str().as_bytes());
+    receipt["request_sha256"] = json!(crate::hash(input));
+    let res = c.execute(req).map_err(|_| "provider_failed")?;
+    receipt["http_status"] = json!(res.status().as_u16());
     if !res.status().is_success() {
         return Err("provider_http_error");
     }
@@ -174,11 +196,27 @@ fn search(p: &str, q: &str) -> Result<Vec<Value>> {
         return Err("provider_response_too_large");
     }
     let mut links_found = Vec::new();
-    links(
-        &serde_json::from_slice(&bytes).map_err(|_| "invalid_search_response")?,
-        &mut links_found,
-        p,
-    );
+    let response: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_search_response")?;
+    receipt["response_sha256"] = json!(crate::hash(&bytes));
+    if matches!(p, "openai_web_search" | "gemini") {
+        receipt["model_invocation_id"] =
+            response[if p == "gemini" { "responseId" } else { "id" }].clone();
+        receipt["model"] = response[if p == "gemini" {
+            "modelVersion"
+        } else {
+            "model"
+        }]
+        .clone();
+    }
+    let rows = match p {
+        "search_api" => &response["organic_results"],
+        "perplexity" => &response["results"],
+        _ => &response,
+    };
+    if matches!(p, "search_api" | "perplexity") && !rows.is_array() {
+        return Err("invalid_search_response");
+    }
+    links(rows, &mut links_found, p);
     Ok(links_found)
 }
 
@@ -204,15 +242,16 @@ pub fn discover(input: &Value) -> (Vec<Value>, Vec<Value>) {
             continue;
         }
         let start = Instant::now();
+        let mut receipt = json!({});
         let (status, msg, rows) = if provider["enabled"] != true || provider["configured"] != true {
             ("disabled", "not enabled or configured", vec![])
         } else {
-            match search(p, &q) {
+            match search(p, &q, &mut receipt) {
                 Ok(rows) => ("ok", "candidate links only", rows),
                 Err(err) => ("error", err, vec![]),
             }
         };
-        traces.push(json!({"provider":p,"query":q,"status":status,"message":msg,
+        traces.push(json!({"provider":p,"query":q,"status":status,"message":msg,"receipt":receipt,
             "duration_ms":start.elapsed().as_millis(),"created_at":now(),"candidate_count":rows.len()}));
         candidates.extend(rows);
     }
