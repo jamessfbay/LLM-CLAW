@@ -1,13 +1,10 @@
-mod document;
-mod transport;
+use llm_claw_rs::{document, transport};
 
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
-type Result<T> = std::result::Result<T, &'static str>;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {

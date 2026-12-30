@@ -1,7 +1,10 @@
 # LLM-CLAW
 
-**Opt-in Rust worker:** [setup, Obscura, shadow evaluation and release gates](docs/NATIVE.md).
-Python remains the default. No new services are required for existing deployments.
+**Standalone Rust engine:** [CLI, RPC, browser setup and validation](docs/RUST_ENGINE.md).
+Build with `cargo build --release --locked`. The Rust executable
+`target/release/llm-claw` does not launch Python. Existing Python installations
+and NOX defaults remain unchanged pending PDF and JSON validation.
+The [optional parser worker](docs/NATIVE.md) is a separate compatibility path.
 
 When used with NOX, LLM-CLAW is an observer only. `observer-output/2.0` binds
 decision-grade quotations to immutable raw-source hashes and exact text spans;
@@ -22,13 +25,13 @@ data need
 
 The core governance rule is strict: LLM providers can create candidates, analysis notes, or verification notes, but final facts must be tied to raw fetched sources.
 
-## Install
+## Python installation
 
 ```bash
 python3 -m pip install -e ".[dev]"
 ```
 
-## CLI
+## Python CLI
 
 ```bash
 llm-claw providers list

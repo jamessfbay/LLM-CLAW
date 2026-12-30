@@ -17,6 +17,10 @@ static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
 pub fn parse(format: &str, encoded: &str, expected: &str) -> Result<Value> {
     let raw = STANDARD.decode(encoded).map_err(|_| "invalid_base64")?;
+    parse_bytes(format, raw, expected)
+}
+
+pub fn parse_bytes(format: &str, raw: Vec<u8>, expected: &str) -> Result<Value> {
     if raw.len() > MAX_BYTES {
         return Err("source_too_large");
     }
@@ -39,7 +43,13 @@ pub fn parse(format: &str, encoded: &str, expected: &str) -> Result<Value> {
             pages
                 .iter()
                 .enumerate()
-                .map(|(i, t)| format!("[Page {}]\n{}", i + 1, t))
+                .map(|(i, t)| {
+                    format!(
+                        "[Page {}]\n{}",
+                        i + 1,
+                        t.trim_start_matches('\n').replace("\n\n", "\n")
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n")
         }

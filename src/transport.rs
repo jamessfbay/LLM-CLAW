@@ -36,6 +36,15 @@ fn public(addr: IpAddr) -> bool {
 }
 
 pub fn fetch(input: &str, allowed: &[String], agent: &str, limit: usize) -> Result<Value> {
+    let (status, content_type, encoding, url, body) = download(input, allowed, agent, limit)?;
+    Ok(
+        json!({"status":status,"content_type":content_type,"encoding":encoding,"url":url,
+       "sha256":format!("{:x}",Sha256::digest(&body)),"data":STANDARD.encode(body)}),
+    )
+}
+
+pub type Response = (u16, String, String, String, Vec<u8>);
+pub fn download(input: &str, allowed: &[String], agent: &str, limit: usize) -> Result<Response> {
     let url = Url::parse(input).map_err(|_| "invalid_remote_url")?;
     let host = url.host_str().ok_or("invalid_remote_url")?;
     if !matches!(url.scheme(), "http" | "https")
@@ -90,10 +99,7 @@ pub fn fetch(input: &str, allowed: &[String], agent: &str, limit: usize) -> Resu
     if body.len() > limit {
         return Err("source_too_large");
     }
-    Ok(
-        json!({"status":status,"content_type":content_type,"encoding":encoding,"url":url,
-       "sha256":format!("{:x}",Sha256::digest(&body)),"data":STANDARD.encode(body)}),
-    )
+    Ok((status, content_type, encoding, url, body))
 }
 
 #[cfg(test)]
