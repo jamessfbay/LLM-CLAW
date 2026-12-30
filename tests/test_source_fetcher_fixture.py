@@ -17,6 +17,35 @@ from llm_claw.pipeline.extractors import _sentences
 from llm_claw.pipeline import source_fetcher
 
 
+def test_identical_sources_share_parser_not_provenance(tmp_path, monkeypatch):
+    fixture = Path(__file__).parent / "fixtures" / "staff_report.html"
+    body = fixture.read_bytes()
+    files = [tmp_path / f"mirror{i}.html" for i in range(6)]
+    for path in files:
+        path.write_bytes(body)
+    items = [CandidateSource(provider="crawler", title=p.name, url=p.as_uri(),
+                             publisher="City", is_official=True) for p in files]
+    fetcher = SourceFetcher(Settings(workspace=tmp_path, source_file_roots=[tmp_path]))
+    original = source_fetcher._extract_file_text
+    calls = []
+    def counted(path, data):
+        calls.append(path)
+        return original(path, data)
+    monkeypatch.setattr(source_fetcher, "_extract_file_text", counted)
+    sources, logs = fetcher.fetch_with_diagnostics(items)
+    assert [s.source_url for s in sources] == [i.url for i in items]
+    assert [d.candidate_id for d in logs] == [i.id for i in items]
+    assert len(calls) == 1
+    raw = Path(sources[0].raw_path)
+    raw.write_bytes(b"!" * len(body))
+    fetcher.fetch(items[:1])
+    assert raw.read_bytes() == body
+    files[0].write_bytes(body + b" changed")
+    updated = fetcher.fetch(items[:1])[0]
+    assert updated.content_hash != sources[0].content_hash
+    assert len(calls) == 2
+
+
 def test_source_fetcher_reads_local_html_fixture(tmp_path: Path) -> None:
     fixture = Path(__file__).parent / "fixtures" / "staff_report.html"
     candidate = CandidateSource(

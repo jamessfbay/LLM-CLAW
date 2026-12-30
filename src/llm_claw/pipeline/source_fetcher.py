@@ -11,9 +11,10 @@ import re
 import socket
 import subprocess
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlunparse
 from urllib.error import HTTPError
@@ -34,6 +35,35 @@ class SourceFetcher:
         self.aisa_extract_attempts = 0
         self.aisa_reddit_comment_attempts = 0
         self._fallback_lock = Lock()
+        self._parse_locks = [Lock() for _ in range(16)]
+        self._texts: OrderedDict[Path, str] = OrderedDict()
+        self._text_lock = Lock()
+
+    def _store_and_extract(self, path: Path, data: bytes) -> str:
+        # Paths are keyed by the exact bytes and parser suffix, never by URL.
+        # Keep authorization, fetching and diagnostics outside the cache.
+        with self._parse_locks[hash(path) % len(self._parse_locks)]:
+            if (path.is_symlink() or not path.is_file() or path.stat().st_size != len(data)
+                    or path.read_bytes() != data):
+                with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                    tmp = Path(temp.name)
+                    try:
+                        temp.write(data)
+                        temp.close()
+                        tmp.replace(path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+            with self._text_lock:
+                if path in self._texts:
+                    self._texts.move_to_end(path)
+                    return self._texts[path]
+            text = _extract_file_text(path, data)
+            if text and len(text) <= 256_000:
+                with self._text_lock:
+                    self._texts[path] = text
+                    if len(self._texts) > 16:
+                        self._texts.popitem(last=False)
+            return text
 
     def fetch(self, candidates: list[CandidateSource]) -> list[RawSource]:
         sources, _diagnostics = self.fetch_with_diagnostics(candidates)
@@ -110,8 +140,7 @@ class SourceFetcher:
         data = path.read_bytes()
         digest = _hash(data)
         copy_path = self.raw_dir / f"{digest}{path.suffix.lower()}"
-        copy_path.write_bytes(data)
-        text = _extract_file_text(path, data)
+        text = self._store_and_extract(copy_path, data)
         drop_reason = _drop_reason(text, raw_data=data)
         if drop_reason:
             return None, _diagnostic(
@@ -404,8 +433,7 @@ class SourceFetcher:
             else ".html"
         )
         path = self.raw_dir / f"{digest}{suffix}"
-        path.write_bytes(data)
-        return digest, suffix, path, _extract_file_text(path, data)
+        return digest, suffix, path, self._store_and_extract(path, data)
 
 
 def _hash(data: bytes) -> str:
@@ -460,7 +488,7 @@ def _extract_file_text(path: Path, data: bytes) -> str:
         try:
             from pypdf import PdfReader
 
-            reader = PdfReader(path)
+            reader = PdfReader(io.BytesIO(data))
             pages = [page.extract_text() or "" for page in reader.pages]
             return "\n\n".join(f"[Page {index + 1}]\n{text}" for index, text in enumerate(pages))
         except Exception:
